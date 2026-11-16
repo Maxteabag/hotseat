@@ -1239,8 +1239,8 @@ func TestJSONShapes(t *testing.T) {
 	}{
 		{[]string{"list", "--json"}, []string{"accounts", "capabilities", "codex", "error", "extensions", "generated_at",
 			"model_usage", "sessions", "stopped"}, "", nil},
-		{[]string{"show", "work", "--json"}, []string{"access_expires_at", "access_hours_left", "alias", "email", "error",
-			"is_active", "org", "plan", "plan_label", "rate_limit_tier", "refresh_expires_at", "signin_days_left",
+		{[]string{"show", "work", "--json"}, []string{"access_expires_at", "access_hours_left", "alias", "email", "error", "error_code",
+			"is_active", "org", "org_uuid", "plan", "plan_label", "rate_limit_tier", "refresh_expires_at", "signin_days_left",
 			"signin_due_soon", "usage"}, "", nil},
 		{[]string{"verify", "work", "--json"}, []string{"alias", "ok", "usage"}, "", nil},
 		{[]string{"window", "work", "--json"}, []string{"alias", "config_dir", "started", "terminal"}, "", nil},

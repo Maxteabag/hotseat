@@ -858,6 +858,42 @@ func TestDetachedSpawnRunsAndDetaches(t *testing.T) {
 	}
 }
 
+// profilesUnreadableAfterActiveBackend moves only the private test fault to
+// the snapshot boundary. The real activation lock/check and backend operations
+// run unchanged; no fabricated error or guard result is returned.
+type profilesUnreadableAfterActiveBackend struct {
+	*LinuxBackend
+	activeCalls        int
+	profilesCalls      int
+	activationObserved bool
+	current            *Account
+	activeErr          error
+	permissionErr      error
+	listingErr         error
+}
+
+func (b *profilesUnreadableAfterActiveBackend) active() (*Account, error) {
+	b.activeCalls++
+	info, lockErr := os.Stat(filepath.Join(b.ProfilesDir(), ".activation.lock"))
+	b.activationObserved = lockErr == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o600
+	b.current, b.activeErr = b.LinuxBackend.active()
+	if b.activeErr != nil || b.current == nil {
+		return b.current, b.activeErr
+	}
+	b.permissionErr = os.Chmod(b.ProfilesDir(), 0o100) // traversable, not listable
+	if b.permissionErr != nil {
+		return nil, b.permissionErr
+	}
+	return b.current, nil
+}
+
+func (b *profilesUnreadableAfterActiveBackend) profiles() ([]Account, error) {
+	b.profilesCalls++
+	accounts, err := b.LinuxBackend.profiles() // real os.ReadDir, not an error stub
+	b.listingErr = err
+	return accounts, err
+}
+
 func TestSwitchRefusesWhenProfilesCannotBeListed(t *testing.T) {
 	// Listing the profiles is how the outgoing live token finds its way back
 	// into its own profile. If that listing fails, the switch must stop before
@@ -867,14 +903,30 @@ func TestSwitchRefusesWhenProfilesCannotBeListed(t *testing.T) {
 	}
 	f := newSwitchFixture(t)
 	profiles := filepath.Join(f.root, "profiles")
-	if err := os.Chmod(profiles, 0o100); err != nil { // traversable, not listable
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = os.Chmod(profiles, 0o700) })
-	_, err := Switch(f.backend, "other", 1, true)
+	// Admit through the real activation guard before making the original
+	// backend's profile enumeration fail. An unreadable root at entry now
+	// intentionally fails earlier with invalid_lock (AUTH934-EARLY-ROOT-REFUSAL).
+	backend := &profilesUnreadableAfterActiveBackend{LinuxBackend: f.backend}
+	_, err := Switch(backend, "other", 1, true)
+	if backend.activeCalls != 1 || backend.profilesCalls != 1 || !backend.activationObserved {
+		t.Fatalf("real guarded snapshot/list path not reached: active=%d profiles=%d activation=%v",
+			backend.activeCalls, backend.profilesCalls, backend.activationObserved)
+	}
+	if backend.activeErr != nil || backend.permissionErr != nil || backend.current == nil || backend.current.Token != "LIVE" {
+		t.Fatalf("original active read or permission fixture failed: active=%v chmod=%v current=%v",
+			backend.activeErr, backend.permissionErr, backend.current != nil)
+	}
 	var be *BackendError
 	if !errors.As(err, &be) {
 		t.Fatalf("expected a BackendError, got %v", err)
+	}
+	if err != backend.listingErr || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("original ReadDir permission error was not propagated unchanged: %v", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != profiles {
+		t.Fatalf("permission failure did not come from the actual profiles directory: %v", err)
 	}
 	live := filepath.Join(f.root, ".credentials.json")
 	if f.token(live) != "LIVE" {
@@ -882,5 +934,63 @@ func TestSwitchRefusesWhenProfilesCannotBeListed(t *testing.T) {
 	}
 	if got := f.token(filepath.Join(profiles, "work", "credentials.json")); got != "WORK-OLD" {
 		t.Fatalf("work profile token = %q", got)
+	}
+}
+
+func TestSwitchRefusesUnreadableActivationRootBeforeSnapshot(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs POSIX permissions and a non-root user")
+	}
+	f := newSwitchFixture(t)
+	profiles := filepath.Join(f.root, "profiles")
+	t.Cleanup(func() { _ = os.Chmod(profiles, 0o700) })
+	credentials := []string{
+		filepath.Join(f.root, ".credentials.json"),
+		filepath.Join(profiles, "work", "credentials.json"),
+		filepath.Join(profiles, "other", "credentials.json"),
+	}
+	before := make(map[string][]byte, len(credentials))
+	for _, name := range credentials {
+		payload, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[name] = payload
+	}
+	// The target exists and the only fault is the real private root permission
+	// at admission. Reuse the original-operation forwarding backend to prove
+	// Switch refuses before either snapshot method can run.
+	backend := &profilesUnreadableAfterActiveBackend{LinuxBackend: f.backend}
+	if err := os.Chmod(profiles, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Switch(backend, "other", 1, true)
+	// Restore only after the real call, for byte checks and reliable cleanup.
+	if restoreErr := os.Chmod(profiles, 0o700); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	var lockErr *ActivationLockError
+	if !errors.As(err, &lockErr) || lockErr.Code != "invalid_lock" {
+		t.Fatalf("expected exact invalid_lock admission refusal, got %v", err)
+	}
+	if err.Error() != "Account activation refused: invalid_lock" {
+		t.Fatalf("activation refusal text = %q", err.Error())
+	}
+	var backendErr *BackendError
+	if errors.As(err, &backendErr) {
+		t.Fatalf("unreadable activation root reached backend listing: %v", err)
+	}
+	if backend.activeCalls != 0 || backend.profilesCalls != 0 {
+		t.Fatalf("snapshot methods ran before admission: active=%d profiles=%d",
+			backend.activeCalls, backend.profilesCalls)
+	}
+	for _, name := range credentials {
+		after, readErr := os.ReadFile(name)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !reflect.DeepEqual(after, before[name]) {
+			t.Fatalf("credential bytes changed after refusal: %s", name)
+		}
 	}
 }
