@@ -432,6 +432,9 @@ func (c *Collector) probe(ctx context.Context, account *claude.Account) (*quota.
 // 403 can be model/policy/challenge denial; its old Error() text is not evidence.
 // Generic RefreshError similarly remains unknown unless a typed cause survives.
 func accountErrorCode(err error) string {
+	if errors.Is(err, claude.ErrReauthenticationRequired) {
+		return "auth_error"
+	}
 	var usage *quota.UsageError
 	var probe *quota.ProbeError
 	if errors.As(err, &usage) && usage != nil && usage.HTTPStatus == http.StatusUnauthorized ||
