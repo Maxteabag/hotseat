@@ -342,7 +342,7 @@ func envValue(environ []string, key string) (string, bool) {
 func RefreshCommand(claude string) []string {
 	return []string{claude, "--safe-mode", "--print", "--model", "haiku", "--tools", "",
 		"--no-session-persistence", "--max-budget-usd", "0.02",
-		"--output-format", "json", "--system-prompt", "Reply only OK.", "Reply OK."}
+		"--output-format", "stream-json", "--verbose", "--system-prompt", "Reply only OK.", "Reply OK."}
 }
 
 func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, claude string, now float64) (map[string]any, error) {
@@ -391,11 +391,16 @@ func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, cla
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = work
 	cmd.Env = env
-	// The output is discarded; the side effect on disk is the answer. Stdout and
-	// Stderr stay nil (the null device) rather than a pipe: a piped Run only
-	// returns once every holder of the pipe has closed it, so a child the CLI
-	// leaves behind would keep the refresh hanging past CLITimeout.
-	if err := run(cmd); err != nil {
+	// A private unlinked descriptor retains only in-process native error evidence.
+	// It is not a pipe: descendants cannot keep Run waiting after the CLI exits.
+	// Raw output is never logged or returned, and stderr remains discarded.
+	evidence := refreshEvidenceFile(work)
+	if evidence != nil {
+		defer evidence.Close()
+		cmd.Stdout = evidence
+	}
+	cliErr := run(cmd)
+	if err := cliErr; err != nil {
 		var exit *exec.ExitError
 		if ctx.Err() != nil {
 			return nil, refreshErrorf(ctx.Err(), "could not run %s: timed out after %d seconds", claude, int(CLITimeout/time.Second))
@@ -406,14 +411,28 @@ func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, cla
 			return nil, refreshErrorf(err, "could not run %s: %v", claude, err)
 		}
 	}
+	loginRejected := func() bool {
+		return cliErr != nil && getString(getMap(credentials, "claudeAiOauth"), "accessToken") != "" &&
+			nativeRefreshRejectedLogin(evidence)
+	}
+	reauth := func() error {
+		return &RefreshError{Msg: "the native CLI removed this login and reported an authentication failure; a browser sign-in is needed",
+			Err: ErrReauthenticationRequired}
+	}
 
 	raw, err := os.ReadFile(credPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && loginRejected() {
+			return nil, reauth()
+		}
 		return nil, refreshErrorf(err, "the CLI left unreadable credentials behind: %v", err)
 	}
 	rotated, err := DecodeObject(raw)
 	if err != nil {
 		return nil, refreshErrorf(err, "the CLI left unreadable credentials behind: %v", err)
+	}
+	if getString(getMap(rotated, "claudeAiOauth"), "accessToken") == "" && loginRejected() {
+		return nil, reauth()
 	}
 	if !reflect.DeepEqual(rotated, seeded) {
 		// A rotated refresh token exists only here until it is stored. Persist a

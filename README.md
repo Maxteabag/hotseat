@@ -160,6 +160,14 @@ token, that is adopted instead and no request is spent. A failed automatic
 refresh is not retried for an hour; `HOTSEAT_NO_REFRESH=1` turns the automatic
 path off entirely.
 
+When the official CLI removes the isolated login and emits both a structured
+authentication-failed assistant event and a terminal error result, Hotseat
+preserves that typed evidence as `auth_error` for an enabled guarded repair
+controller. Neither expiry, a failed process, text mentioning authentication,
+nor a quota/model-policy error alone triggers this classification. Diagnostic
+output stays on a private unlinked descriptor and is never logged; oversized or
+incomplete evidence remains unknown. The saved profile is unchanged on failure.
+
 Renewing an access token does not extend the refresh window, so every Claude
 account has an interactive-login deadline of roughly a month that no activity
 postpones. `hotseat list` shows it, and it turns red inside seven days. Past

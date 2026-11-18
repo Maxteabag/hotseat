@@ -185,28 +185,38 @@ func TestStructuredAuthMetadataDoesNotPromoteGenericRefreshFailureOrProbeOldToke
 }
 
 func TestStructuredAuthMetadataPreservesTypedRefreshCauseWithoutProbingOldToken(t *testing.T) {
-	now := time.Unix(1700000000, 0)
-	account := testAccount(now)
-	account.AccessExpiresAt = ms(now.Add(-time.Hour))
-	c := newCollector(t, &fakeBackend{accounts: []claude.Account{account}})
-	c.Now = func() float64 { return float64(now.Unix()) }
-	c.AutoRefresh = func(claude.Backend, *claude.Account) error {
-		// Real typed boundary over an in-process response, not an Error() string.
-		cause := nativeUsageFailure(context.Background(), 401, nil)
-		return &claude.RefreshError{Msg: "fixture refresh rejection", Err: fmt.Errorf("cause: %w", cause)}
-	}
-	c.Usage = func(context.Context, string) (quota.Summary, error) {
-		t.Fatal("superseded access token was probed")
-		return quota.Summary{}, nil
-	}
-	c.HeaderProbe = func(context.Context, string) (quota.Headers, error) {
-		t.Fatal("superseded access token was probed")
-		return nil, nil
-	}
-	_, row := accountJSON(t, c)
-	if row["error_code"] != "auth_error" || row["usage"] != nil ||
-		row["error"] != "Access token expired; refresh failed: fixture refresh rejection" {
-		t.Fatal("typed cause or legacy refresh outcome changed")
+	for _, test := range []struct {
+		name  string
+		cause error
+	}{
+		{"provider401", nativeUsageFailure(context.Background(), 401, nil)},
+		{"native_removed_login", claude.ErrReauthenticationRequired},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Unix(1700000000, 0)
+			account := testAccount(now)
+			account.AccessExpiresAt = ms(now.Add(-time.Hour))
+			c := newCollector(t, &fakeBackend{accounts: []claude.Account{account}})
+			c.Now = func() float64 { return float64(now.Unix()) }
+			c.AutoRefresh = func(claude.Backend, *claude.Account) error {
+				// Real typed boundary over an in-process response, not an Error() string.
+				cause := test.cause
+				return &claude.RefreshError{Msg: "fixture refresh rejection", Err: fmt.Errorf("cause: %w", cause)}
+			}
+			c.Usage = func(context.Context, string) (quota.Summary, error) {
+				t.Fatal("superseded access token was probed")
+				return quota.Summary{}, nil
+			}
+			c.HeaderProbe = func(context.Context, string) (quota.Headers, error) {
+				t.Fatal("superseded access token was probed")
+				return nil, nil
+			}
+			_, row := accountJSON(t, c)
+			if row["error_code"] != "auth_error" || row["usage"] != nil ||
+				row["error"] != "Access token expired; refresh failed: fixture refresh rejection" {
+				t.Fatal("typed cause or legacy refresh outcome changed")
+			}
+		})
 	}
 }
 

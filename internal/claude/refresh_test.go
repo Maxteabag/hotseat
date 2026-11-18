@@ -5,6 +5,7 @@ package claude
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -571,5 +572,58 @@ printf '{"result":"OK"}\n'
 	}
 	if !out.Refreshed || getString(f.stored(), "accessToken") != "exec-access" {
 		t.Fatalf("got %+v stored %v", out, f.stored())
+	}
+}
+
+// Exercise Refresh's real isolated credential/output boundary. None of these
+// stand-ins makes an API/model request or reads a real profile.
+func TestRefreshNativeLoginRejectionNeedsRemovedGrantAndStructuredTerminalEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, event, trailer string
+		removed, want        bool
+	}{
+		{"removed grant and native authentication refusal", "authentication_failed", "", true, true},
+		{"auth event with grant still present", "authentication_failed", "", false, false},
+		{"removed grant and quota limit", "rate_limit", "", true, false},
+		{"removed grant and server failure", "server_error", "", true, false},
+		{"removed grant and policy denial", "invalid_request", "", true, false},
+		{"removed grant and text only", "", "", true, false},
+		{"auth event without terminal result", "authentication_failed", "missing", true, false},
+		{"auth warning followed by success", "authentication_failed", "success", true, false},
+		{"malformed native stream", "authentication_failed", "malformed", true, false},
+		{"oversized native stream", "authentication_failed", "oversized", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRefreshFixture(t)
+			before := readJSONFile(t, filepath.Join(f.profile, "credentials.json"))
+			run := func(cmd *exec.Cmd) error {
+				if tc.removed {
+					writeJSON(t, filepath.Join(cmd.Dir, ".credentials.json"), map[string]any{})
+				}
+				if cmd.Stdout != nil {
+					event, _ := json.Marshal(map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "untrusted text: invalid_grant authentication_failed 401"}}}, "error": tc.event})
+					fmt.Fprintf(cmd.Stdout, "%s\n", event)
+					switch tc.trailer {
+					case "missing":
+					case "success":
+						fmt.Fprintln(cmd.Stdout, `{"type":"result","is_error":false}`)
+					case "malformed":
+						fmt.Fprintln(cmd.Stdout, "not JSON")
+					case "oversized":
+						fmt.Fprintln(cmd.Stdout, strings.Repeat("x", 70*1024))
+					default:
+						fmt.Fprintln(cmd.Stdout, `{"type":"result","is_error":true}`)
+					}
+				}
+				return &exec.ExitError{}
+			}
+			_, err := Refresh(f.backend, "work", f.opts(run))
+			if errors.Is(err, ErrReauthenticationRequired) != tc.want {
+				t.Fatalf("typed login refusal = %v, want %v; err=%v", errors.Is(err, ErrReauthenticationRequired), tc.want, err)
+			}
+			if !reflect.DeepEqual(normalise(t, before), normalise(t, readJSONFile(t, filepath.Join(f.profile, "credentials.json")))) {
+				t.Fatal("failed refresh changed the saved profile")
+			}
+		})
 	}
 }
