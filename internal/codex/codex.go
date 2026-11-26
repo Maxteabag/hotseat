@@ -140,17 +140,17 @@ func (c *Codex) httpClient() *http.Client {
 	return http.DefaultClient
 }
 
-// Claims decodes the identity claims of a JWT without verifying it.
+// Claims decodes the claims of a JWT without verifying it.
 //
 // Verification would need OpenAI's signing keys and a network call. This is only
 // used to label an account the user is already signed into, so the claims are
 // read as-is and never trusted for authorisation. Anything malformed is an
 // empty map, never an error.
-func Claims(idToken string) map[string]any {
-	if idToken == "" || strings.Count(idToken, ".") != 2 {
+func Claims(token string) map[string]any {
+	if token == "" || strings.Count(token, ".") != 2 {
 		return map[string]any{}
 	}
-	payload := decodeSegment(strings.Split(idToken, ".")[1])
+	payload := decodeSegment(strings.Split(token, ".")[1])
 	if payload == nil {
 		return map[string]any{}
 	}
@@ -207,12 +207,20 @@ func (c *Codex) identity(authFile string) *Identity {
 	} else {
 		identity.AccountID = stringPtr(tokens["account_id"])
 	}
-	if expires, ok := number(claims["exp"]); ok {
+	// The ID token describes the account. The access token is sent to the provider.
+	access := Claims(stringOf(tokens["access_token"]))
+	if expires, ok := number(access["exp"]); ok && expires > 0 {
 		identity.TokenExpiresAt = &expires
-		if expires != 0 {
-			hours := (expires - float64(c.timeNow().UnixNano())/1e9) / 3600
+		hours := (expires - float64(c.timeNow().UnixNano())/1e9) / 3600
+		if hours > 0 {
+			// The desk rounds to hundredths. Keep a still-valid token above zero.
+			hours = max(hours, 0.01)
+			identity.TokenHoursLeft = &hours
+		} else if stringOf(tokens["refresh_token"]) == "" && !identity.APIKeyPresent {
 			identity.TokenHoursLeft = &hours
 		}
+		// A renewable access token's expiry does not require signing in. Leave
+		// that badge to the provider's separate sign-in verdict.
 	}
 	return identity
 }
