@@ -49,11 +49,17 @@ func newAccountsFixture(t *testing.T) *accountsFixture {
 
 func (f *accountsFixture) write(path, email, accountID string, exp float64) {
 	f.t.Helper()
+	token := idToken(email, "pro", accountID, exp)
+	f.writeAuth(path, map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{
+		"id_token": token, "access_token": token, "account_id": accountID}})
+}
+
+func (f *accountsFixture) writeAuth(path string, auth map[string]any) {
+	f.t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		f.t.Fatal(err)
 	}
-	payload, _ := json.Marshal(map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{
-		"id_token": idToken(email, "pro", accountID, exp), "account_id": accountID}})
+	payload, _ := json.Marshal(auth)
 	if err := os.WriteFile(path, payload, 0o600); err != nil {
 		f.t.Fatal(err)
 	}
@@ -132,15 +138,56 @@ func TestTheLiveAccountIsNotMatchedOnEmailAlone(t *testing.T) {
 	}
 }
 
-func TestAnExpiredStoredTokenIsReportedNotHidden(t *testing.T) {
-	f := newAccountsFixture(t)
-	f.write(f.profile("work"), "work@example.com", "acc-1", past)
-	entry := f.codex.Accounts()[0]
-	if entry.TokenHoursLeft == nil || *entry.TokenHoursLeft >= 0 {
-		t.Fatalf("token_hours_left = %v", entry.TokenHoursLeft)
-	}
-	if entry.TokenExpiresAt == nil || *entry.TokenExpiresAt != past {
-		t.Fatalf("token_expires_at = %v", entry.TokenExpiresAt)
+func TestAccountTokenBadgeUsesAccessExpiryAndRenewability(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	expired := float64(now.Unix() - 3600)
+	valid := float64(now.Unix() + 3600)
+	almost := float64(now.Unix() + 1)
+	hour, short, overdue := 1.0, 0.01, -1.0
+	for _, tc := range []struct {
+		name      string
+		accessExp float64
+		refresh   string
+		apiKey    bool
+		wantHours *float64
+	}{
+		{name: "expired ID with valid access", accessExp: valid, refresh: "renewable", wantHours: &hour},
+		{name: "valid access rounds above zero", accessExp: almost, wantHours: &short},
+		{name: "expired access with refresh", accessExp: expired, refresh: "renewable"},
+		{name: "expired access with API key", accessExp: expired, apiKey: true},
+		{name: "expired access without renewal", accessExp: expired, wantHours: &overdue},
+		{name: "opaque access has no known expiry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountsFixture(t)
+			f.codex.now = func() time.Time { return now }
+			access := "opaque-access-token"
+			if tc.accessExp != 0 {
+				access = idToken("", "", "", tc.accessExp)
+			}
+			auth := map[string]any{"tokens": map[string]any{
+				"id_token":     idToken("work@example.com", "pro", "acc-1", expired),
+				"access_token": access, "refresh_token": tc.refresh,
+			}}
+			if tc.apiKey {
+				auth["OPENAI_API_KEY"] = "fixture-key"
+			}
+			f.writeAuth(f.profile("work"), auth)
+			entry := f.codex.Accounts()[0]
+			var wantExpiry *float64
+			if tc.accessExp != 0 {
+				wantExpiry = &tc.accessExp
+			}
+			if !reflect.DeepEqual(entry.TokenExpiresAt, wantExpiry) {
+				t.Fatalf("token_expires_at = %v, expected access expiry %v", entry.TokenExpiresAt, wantExpiry)
+			}
+			if !reflect.DeepEqual(entry.TokenHoursLeft, tc.wantHours) {
+				t.Fatalf("token_hours_left = %v, want %v", entry.TokenHoursLeft, tc.wantHours)
+			}
+			if entry.Email == nil || *entry.Email != "work@example.com" || entry.Plan == nil || *entry.Plan != "pro" {
+				t.Fatal("identity did not come from the ID token")
+			}
+		})
 	}
 }
 
