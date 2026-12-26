@@ -29,6 +29,9 @@ import (
 // reading that takes longer than this is stuck rather than slow.
 const UsageTimeout = 20 * time.Second
 
+// pipeWaitDelay is how long to keep reading a finished CLI's output pipes.
+const pipeWaitDelay = time.Second
+
 // Window is one allowance window: the rolling 5-hour window or the week.
 type Window struct {
 	Label       string   `json:"label"`
@@ -131,7 +134,13 @@ func (m *Muse) run(ctx context.Context, argv []string) ([]byte, []byte, int, err
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// A background child that inherited the pipes must not hold Run open past the
+	// timeout; once the CLI has exited its answer is complete.
+	cmd.WaitDelay = pipeWaitDelay
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return stdout.Bytes(), stderr.Bytes(), exit.ExitCode(), nil

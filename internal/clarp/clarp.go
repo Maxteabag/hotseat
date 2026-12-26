@@ -47,6 +47,9 @@ const ClaudeBackend = "claude"
 // adminTimeout bounds `clarp-admin sessions` and `ps`.
 const adminTimeout = 30 * time.Second
 
+// pipeWaitDelay is how long to keep reading a finished command's output pipe.
+const pipeWaitDelay = time.Second
+
 // sessionInPrompt is the session slug an agent process carries in its own system
 // prompt.
 var sessionInPrompt = regexp.MustCompile(`session id for this agent is .([A-Za-z0-9._-]+)`)
@@ -139,7 +142,14 @@ func (s *Service) run(cmd *exec.Cmd) ([]byte, error) {
 	if s.Run != nil {
 		return s.Run(cmd)
 	}
-	return cmd.Output()
+	// A background child that inherited the pipe must not hold the read open past
+	// the timeout; once the command has exited its answer is complete.
+	cmd.WaitDelay = pipeWaitDelay
+	out, err := cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	return out, err
 }
 
 // AdminInstalled says whether clarp-admin is on PATH. An injected runner counts
