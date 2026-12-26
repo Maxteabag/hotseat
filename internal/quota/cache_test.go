@@ -75,7 +75,7 @@ func (h *harness) files(t *testing.T) []os.DirEntry {
 }
 
 func TestThrottledRequestIsNotRepeatedDuringCooldown(t *testing.T) {
-	h := newHarness(t, &fakeFetch{err: &UsageError{Message: "usage endpoint returned 429"}})
+	h := newHarness(t, &fakeFetch{err: &UsageError{Message: "usage endpoint returned 429", HTTPStatus: 429}})
 	for range 2 {
 		h.mustFail(t, "429")
 	}
@@ -140,7 +140,7 @@ func TestThrottlePreservesLastGoodDataAndHonorsRetryAfter(t *testing.T) {
 	if _, err := h.read(t); err != nil {
 		t.Fatal(err)
 	}
-	fetch.err = &UsageError{Message: "usage endpoint returned 429", RetryAfter: ptr(120)}
+	fetch.err = &UsageError{Message: "usage endpoint returned 429", HTTPStatus: 429, RetryAfter: ptr(120)}
 	h.now = 161
 	row, err := h.read(t)
 	if err != nil {
@@ -167,7 +167,7 @@ func TestThrottlePreservesLastGoodDataAndHonorsRetryAfter(t *testing.T) {
 }
 
 func TestBackoffIncreasesAndDoesNotMaskAuthFailure(t *testing.T) {
-	fetch := &fakeFetch{err: &UsageError{Message: "429"}}
+	fetch := &fakeFetch{err: &UsageError{Message: "429", HTTPStatus: 429}}
 	h := newHarness(t, fetch)
 	h.mustFail(t, "429")
 	h.now = 161
@@ -183,7 +183,7 @@ func TestBackoffIncreasesAndDoesNotMaskAuthFailure(t *testing.T) {
 }
 
 func TestBackoffCapsAtFiveFailures(t *testing.T) {
-	fetch := &fakeFetch{err: &UsageError{Message: "usage endpoint returned 429"}}
+	fetch := &fakeFetch{err: &UsageError{Message: "usage endpoint returned 429", HTTPStatus: 429}}
 	h := newHarness(t, fetch)
 	// Delays: 60, 120, 240, 480, 960, then 960 again.
 	wants := []float64{60, 120, 240, 480, 960, 960, 960}
@@ -365,12 +365,35 @@ func TestRetryAfterStartsWhenResponseArrives(t *testing.T) {
 	h.cache.Fetch = func(context.Context, string) (Summary, error) {
 		calls++
 		h.now = 130
-		return Summary{}, &UsageError{Message: "usage endpoint returned 429", RetryAfter: ptr(120)}
+		return Summary{}, &UsageError{Message: "usage endpoint returned 429", HTTPStatus: 429, RetryAfter: ptr(120)}
 	}
 	h.mustFail(t, "429")
 	h.now = 235
 	h.mustFail(t, "429")
 	if calls != 1 {
 		t.Fatalf("request retried before response Retry-After elapsed: %d calls", calls)
+	}
+}
+
+func TestAPortNumberIsNotThrottling(t *testing.T) {
+	cause := errors.New("read tcp 10.0.0.2:42912->160.79.104.10:443: i/o timeout")
+	h := newHarness(t, &fakeFetch{err: &UsageError{Message: cause.Error(), Err: cause}})
+	if ue := h.mustFail(t, "i/o timeout"); ue.Err != cause {
+		t.Fatalf("the cause was lost: %v", ue)
+	}
+	h.mustFail(t, "i/o timeout")
+	if h.fetch.calls != 2 {
+		t.Fatalf("calls = %d; a network failure must not start a cooldown", h.fetch.calls)
+	}
+}
+
+func TestAnInfiniteRetryAfterStillStartsACooldown(t *testing.T) {
+	fetch := &fakeFetch{err: &UsageError{Message: "usage endpoint returned 429", HTTPStatus: 429,
+		RetryAfter: retryAfter("inf", time.Unix(100, 0))}}
+	h := newHarness(t, fetch)
+	h.mustFail(t, "retry in 61s")
+	h.mustFail(t, "429")
+	if fetch.calls != 1 {
+		t.Fatalf("calls = %d; the cooldown was not stored", fetch.calls)
 	}
 }

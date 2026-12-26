@@ -107,6 +107,9 @@ func retryAfter(header string, now time.Time) *float64 {
 		return nil
 	}
 	if seconds, err := strconv.ParseFloat(strings.TrimSpace(header), 64); err == nil {
+		if math.IsInf(seconds, 0) {
+			return nil // not a wait, and JSON cannot store it
+		}
 		return clampNonNegative(seconds)
 	}
 	at, err := mail.ParseDate(header)

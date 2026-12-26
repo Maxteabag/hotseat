@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -236,7 +237,7 @@ func (c *Cache) Read(ctx context.Context, token string) (Result, error) {
 		return Result{Summary: result, CheckedAt: checked, Cached: false, Warning: ""}, nil
 	}
 	var usageErr *UsageError
-	if errors.As(err, &usageErr) && strings.Contains(usageErr.Error(), "429") {
+	if errors.As(err, &usageErr) && usageErr.HTTPStatus == http.StatusTooManyRequests {
 		failures := min(int(rec.Failures)+1, 5)
 		delay := float64(MinInterval) * math.Pow(2, float64(failures-1))
 		if usageErr.RetryAfter != nil && *usageErr.RetryAfter > delay {
