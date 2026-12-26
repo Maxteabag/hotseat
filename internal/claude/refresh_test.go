@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -625,5 +626,81 @@ func TestRefreshNativeLoginRejectionNeedsRemovedGrantAndStructuredTerminalEviden
 				t.Fatal("failed refresh changed the saved profile")
 			}
 		})
+	}
+}
+
+func TestRefreshKeepsATokenRotatedBeforeTheCLIFailed(t *testing.T) {
+	// The CLI refreshes first and sends its request second. If the request hangs
+	// until the deadline, the old refresh token is already superseded.
+	f := newRefreshFixture(t)
+	rotate := f.fakeRun(true, "new-access", refreshNow)
+	out := f.refresh(func(cmd *exec.Cmd) error {
+		_ = rotate(cmd)
+		return exec.ErrWaitDelay
+	})
+	if !out.Refreshed || getString(f.stored(), "refreshToken") != "new-refresh" {
+		t.Fatalf("the rotated token was dropped: %+v stored %v", out, f.stored())
+	}
+}
+
+func TestRefreshFailureThatLeavesNoCompleteTokenIsStillAFailure(t *testing.T) {
+	for name, left := range map[string]string{"untouched": "", "half written": `{"claudeAiOauth":{"accessTok`} {
+		t.Run(name, func(t *testing.T) {
+			f := newRefreshFixture(t)
+			_, err := Refresh(f.backend, "work", f.opts(func(cmd *exec.Cmd) error {
+				if left != "" {
+					writeFile(t, filepath.Join(cmd.Dir, ".credentials.json"), left)
+				}
+				return exec.ErrWaitDelay
+			}))
+			if msg := expectRefreshError(t, err).Msg; !strings.HasPrefix(msg, "could not run claude") {
+				t.Fatalf("message = %q", msg)
+			}
+			if getString(f.stored(), "refreshToken") != "old-refresh" {
+				t.Fatalf("stored = %v", f.stored())
+			}
+		})
+	}
+}
+
+func TestRefreshStoresTheTokenWhenBackupsCannotBeWritten(t *testing.T) {
+	f := newRefreshFixture(t)
+	previous := Warn
+	warnings := 0
+	Warn = func(string) { warnings++ }
+	t.Cleanup(func() { Warn = previous })
+	writeFile(t, filepath.Join(f.profile, "backups"), "not a directory")
+	out := f.refresh(f.fakeRun(true, "new-access", refreshNow))
+	if !out.Refreshed || getString(f.stored(), "refreshToken") != "new-refresh" {
+		t.Fatalf("the rotated token was dropped: %+v stored %v", out, f.stored())
+	}
+	if warnings == 0 {
+		t.Fatal("a missing backup must be reported")
+	}
+}
+
+func TestAutoRemembersFailuresOfAccountsRefreshedTogether(t *testing.T) {
+	f := newRefreshFixture(t)
+	writeJSON(t, filepath.Join(f.root, "profiles", "other", "credentials.json"), defaultCreds())
+	var started, finished sync.WaitGroup
+	started.Add(2)
+	fail := func(*exec.Cmd) error {
+		started.Done()
+		started.Wait() // both have read the memo before either writes it
+		return errors.New("no network")
+	}
+	for _, alias := range []string{"work", "other"} {
+		finished.Add(1)
+		go func() {
+			defer finished.Done()
+			if _, err := Auto(f.backend, &Account{Alias: alias}, f.opts(fail)); err == nil {
+				t.Errorf("%s: expected a failure", alias)
+			}
+		}()
+	}
+	finished.Wait()
+	memo := ReadMemo()
+	if getMap(memo, "work") == nil || getMap(memo, "other") == nil {
+		t.Fatalf("a failure was forgotten, so its account is retried every cycle: %v", memo)
 	}
 }

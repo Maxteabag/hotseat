@@ -229,7 +229,7 @@ func backup(directory, name string, data map[string]any, now float64) (string, e
 		if len(stale) > BackupKeep {
 			for _, path := range stale[:len(stale)-BackupKeep] {
 				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return "", err
+					Warn(fmt.Sprintf("hotseat: could not prune an old credentials backup: %v", err))
 				}
 			}
 		}
@@ -237,9 +237,13 @@ func backup(directory, name string, data map[string]any, now float64) (string, e
 	return dest, nil
 }
 
+// store replaces a profile's credentials, keeping a dated copy of the old ones.
+//
+// The copy is a convenience: by now the new refresh token has usually superseded
+// the old one, so failing to back that up must not discard the new one.
 func store(directory string, credentials map[string]any, now float64) error {
 	if _, err := backup(directory, "credentials", nil, now); err != nil {
-		return err
+		Warn(fmt.Sprintf("hotseat: could not back up the previous credentials: %v", err))
 	}
 	return WritePrivateJSON(filepath.Join(directory, "credentials.json"), credentials)
 }
@@ -402,13 +406,19 @@ func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, cla
 	cliErr := run(cmd)
 	if err := cliErr; err != nil {
 		var exit *exec.ExitError
+		var failure error
 		if ctx.Err() != nil {
-			return nil, refreshErrorf(ctx.Err(), "could not run %s: timed out after %d seconds", claude, int(CLITimeout/time.Second))
-		}
-		if !errors.As(err, &exit) {
+			failure = refreshErrorf(ctx.Err(), "could not run %s: timed out after %d seconds", claude, int(CLITimeout/time.Second))
+		} else if !errors.As(err, &exit) {
 			// A non-zero exit is the CLI's business (check=False); failing to
 			// run it at all is ours.
-			return nil, refreshErrorf(err, "could not run %s: %v", claude, err)
+			failure = refreshErrorf(err, "could not run %s: %v", claude, err)
+		}
+		// The CLI rotates the token before it sends the request, so a run that hung
+		// afterwards has still replaced the stored refresh token. Only a run that
+		// left no new token behind is a failure.
+		if failure != nil && !rotatedSince(credPath, seeded) {
+			return nil, failure
 		}
 	}
 	loginRejected := func() bool {
@@ -437,11 +447,27 @@ func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, cla
 	if !reflect.DeepEqual(rotated, seeded) {
 		// A rotated refresh token exists only here until it is stored. Persist a
 		// copy before anything else can fail; a crash now would lock the account out.
+		// If the copy cannot be made, storing it is all the more important.
 		if _, err := backup(directory, "rotated", rotated, now); err != nil {
-			return nil, err
+			Warn(fmt.Sprintf("hotseat: could not back up the refreshed credentials: %v", err))
 		}
 	}
 	return rotated, nil
+}
+
+// rotatedSince reports whether path holds complete credentials with a different
+// access token from the seeded ones.
+func rotatedSince(path string, seeded map[string]any) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	found, err := DecodeObject(raw)
+	if err != nil {
+		return false
+	}
+	access := getString(getMap(found, "claudeAiOauth"), "accessToken")
+	return access != "" && access != getString(getMap(seeded, "claudeAiOauth"), "accessToken")
 }
 
 // round2 mirrors Python's round(x, 2) closely enough for hours.
@@ -555,11 +581,27 @@ func ReadMemo() map[string]any {
 	return object
 }
 
-func writeMemo(data map[string]any) {
+// recordOutcome remembers one account's failure, or forgets it when failure is
+// nil. Accounts refresh in parallel and a refresh takes seconds, so the memo is
+// read again under a lock: writing back an earlier copy would drop the failures
+// recorded meanwhile, and those accounts would be retried on every quota cycle.
+func recordOutcome(alias string, failure map[string]any) {
 	path := MemoPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		Warn(fmt.Sprintf("hotseat: could not record refresh outcome: %v", err))
 		return
+	}
+	lock, err := lockProfile(filepath.Dir(path))
+	if err != nil {
+		Warn(fmt.Sprintf("hotseat: could not record refresh outcome: %v", err))
+		return
+	}
+	defer lock.release()
+	data := ReadMemo()
+	if failure != nil {
+		data[alias] = failure
+	} else {
+		delete(data, alias)
 	}
 	if err := WritePrivateJSON(path, data); err != nil {
 		Warn(fmt.Sprintf("hotseat: could not record refresh outcome: %v", err))
@@ -615,14 +657,12 @@ func Auto(backend Backend, account *Account, opts RefreshOptions) (string, error
 	if err != nil {
 		var refreshErr *RefreshError
 		if errors.As(err, &refreshErr) {
-			memo[account.Alias] = map[string]any{"at": now, "error": err.Error()}
-			writeMemo(memo)
+			recordOutcome(account.Alias, map[string]any{"at": now, "error": err.Error()})
 		}
 		return "", err
 	}
 	if _, remembered := memo[account.Alias]; remembered {
-		delete(memo, account.Alias)
-		writeMemo(memo)
+		recordOutcome(account.Alias, nil)
 	}
 	if !outcome.Refreshed && outcome.Source != "fresh" {
 		return "", &RefreshError{Msg: "the CLI did not rotate the token"}

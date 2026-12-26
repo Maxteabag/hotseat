@@ -701,6 +701,23 @@ func TestSwitchRetargetsTheLiveFilesAndSnapshotsTheOutgoingAccount(t *testing.T)
 	}
 }
 
+func TestSwitchKeepsASavedTokenNewerThanTheLiveOne(t *testing.T) {
+	// Refreshing a profile rotates the saved copy alone, so the live copy of the
+	// same account can hold a refresh token that has been superseded.
+	f := newSwitchFixture(t)
+	work := filepath.Join(f.root, "profiles", "work", "credentials.json")
+	writeJSON(t, work, credentialsFixture("WORK-ROTATED", future+100))
+	if _, err := Switch(f.backend, "other", 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.token(work); got != "WORK-ROTATED" {
+		t.Fatalf("work profile token = %q; the superseded live token replaced it", got)
+	}
+	if got := f.token(filepath.Join(f.root, ".credentials.json")); got != "OTHER" {
+		t.Fatalf("live token = %q", got)
+	}
+}
+
 func TestSwitchNeverSnapshotsIntoAnUnrelatedProfile(t *testing.T) {
 	f := newSwitchFixture(t)
 	// The live account matches no saved profile.

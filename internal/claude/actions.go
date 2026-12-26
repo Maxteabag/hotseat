@@ -597,6 +597,15 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 							return err
 						}
 						destination := filepath.Join(store.ProfilesDir(), candidate.Alias, "credentials.json")
+						// Never move an account backwards: a refresh rotates the saved
+						// profile alone, which supersedes the live copy of its token.
+						outgoingLive, err := DecodeObject(payload)
+						if err != nil {
+							return err
+						}
+						if ExpiresAt(readObject(destination)) > ExpiresAt(outgoingLive) {
+							return nil
+						}
 						return WritePrivate(destination, payload)
 					}()
 					if err != nil {
