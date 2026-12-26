@@ -145,11 +145,15 @@ func decodeIDToken(token string) map[string]any {
 
 // Describe summarises an auth.json for display.
 func Describe(authPath string) Described {
-	out := Described{Email: "?", Plan: "?", Mode: "?"}
 	raw, err := os.ReadFile(authPath)
 	if err != nil {
-		return out
+		return describe(nil)
 	}
+	return describe(raw)
+}
+
+func describe(raw []byte) Described {
+	out := Described{Email: "?", Plan: "?", Mode: "?"}
 	var data map[string]any
 	if err := json.Unmarshal(raw, &data); err != nil || data == nil {
 		return out
@@ -436,8 +440,12 @@ func (p *Profiles) Switch(name string) error {
 			(live.Mode != "apikey" && (live.Email == "?" || saved.Email != live.Email)) {
 			return fail("live account differs from the profile marker; save it under the correct name first")
 		}
-		if err := p.snapshot(active); err != nil {
-			return err
+		// A session pinned to the profile refreshes the saved copy in place, which
+		// revokes the live one. Copying that back would lock the account out.
+		if !refreshedAfter(saved, live) {
+			if err := p.snapshot(active); err != nil {
+				return err
+			}
 		}
 	}
 	if err := os.MkdirAll(p.ProfilesDir(), 0o777); err != nil {
@@ -590,7 +598,8 @@ func (p *Profiles) ProbeCredentials(ctx context.Context, authPath, profileName s
 	}
 	defer os.RemoveAll(probeDir)
 	tempAuth := filepath.Join(probeDir, "auth.json")
-	if err := copyFile(authPath, tempAuth); err != nil {
+	original, err := copyCredential(authPath, tempAuth)
+	if err != nil {
 		return ProbeResult{Status: "error", Email: &email, Error: err.Error()}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -600,7 +609,7 @@ func (p *Profiles) ProbeCredentials(ctx context.Context, authPath, profileName s
 	// Preserve refreshed tokens if any, including after a failed run: the probe
 	// may have rotated the credential before it failed, and the token it replaced
 	// is already revoked.
-	preserveRefreshed(tempAuth, authPath)
+	preserveRefreshed(tempAuth, authPath, p.ProfilesDir(), original)
 
 	if runErr != nil {
 		return ProbeResult{Status: "error", Email: &email, Error: runErr.Error()}

@@ -3,6 +3,7 @@ package codex
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -153,41 +154,96 @@ func atomicWrite(target string, payload []byte) error {
 	return os.Rename(name, target)
 }
 
-// preserveRefreshed copies a credential back over its source when the probe
-// rotated it.
+// preserveRefreshed copies a credential back to where it came from when the probe
+// rotated it. original is what the probe's copy started from.
 //
 // A probe runs Codex against a throwaway copy, and Codex refreshes the token in
 // place. OpenAI rotates the refresh token on every refresh and revokes the
 // previous one, so a rotated credential left in the copy is not a lost reading:
 // it locks the account out until the user signs in again. It is therefore
 // written back whether or not the probe itself succeeded.
-func preserveRefreshed(temporary, source string) {
+//
+// A probe can take a minute and a half, and source can change meanwhile: the
+// user switches account, signs in again, or a session refreshes it. An unrotated
+// copy is therefore never written, and a rotated one never replaces a different
+// account or a newer credential.
+func preserveRefreshed(temporary, source, profilesDir string, original []byte) {
 	fresh, err := os.ReadFile(temporary)
-	if err != nil {
-		return
-	}
-	original, err := os.ReadFile(source)
 	if err != nil || bytes.Equal(fresh, original) {
 		return
 	}
-	if err := atomicWrite(source, fresh); err != nil {
+	if !holdsCredential(fresh) {
+		// Codex rewrites auth.json in place, so one killed at the deadline can
+		// leave half a file. The stored credential is the better copy.
+		Warn(fmt.Sprintf("hotseat: the Codex probe left an incomplete credential; keeping %s", source))
+		return
+	}
+	current, err := os.ReadFile(source)
+	if err != nil {
+		return
+	}
+	target := source
+	if !bytes.Equal(current, original) {
+		now, rotated := describe(current), describe(fresh)
+		if now.AccountID == rotated.AccountID && now.Email == rotated.Email {
+			if !refreshedAfter(rotated, now) {
+				return
+			}
+		} else if target = profileHolding(profilesDir, original); target == "" {
+			Warn(fmt.Sprintf("hotseat: %s changed account during a Codex probe; the token refreshed for %s was not stored",
+				source, rotated.Email))
+			return
+		}
+	}
+	if err := atomicWrite(target, fresh); err != nil {
 		// The rotated token exists only in the temp copy that is about to be
 		// removed; say so rather than lock the account out silently.
-		Warn(fmt.Sprintf("hotseat: could not store the refreshed Codex token for %s: %v", source, err))
+		Warn(fmt.Sprintf("hotseat: could not store the refreshed Codex token for %s: %v", target, err))
 	}
 }
 
-// copyFile copies bytes and mode, like shutil.copy.
-func copyFile(source, target string) error {
-	info, err := os.Stat(source)
-	if err != nil {
-		return err
+// holdsCredential reports whether raw is a complete auth.json that can sign in.
+func holdsCredential(raw []byte) bool {
+	var stored map[string]any
+	if json.Unmarshal(raw, &stored) != nil {
+		return false
 	}
+	tokens, _ := stored["tokens"].(map[string]any)
+	return truthy(tokens["refresh_token"]) || truthy(stored["OPENAI_API_KEY"])
+}
+
+// refreshedAfter reports whether a was refreshed later than b. It is false when
+// either credential does not say.
+func refreshedAfter(a, b Described) bool {
+	at, errA := time.Parse(time.RFC3339Nano, a.LastRefresh)
+	bt, errB := time.Parse(time.RFC3339Nano, b.LastRefresh)
+	return errA == nil && errB == nil && at.After(bt)
+}
+
+// profileHolding is the auth.json of the saved profile whose credential is
+// exactly payload, or "".
+func profileHolding(profilesDir string, payload []byte) string {
+	entries, err := os.ReadDir(profilesDir)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		path := filepath.Join(profilesDir, entry.Name(), "auth.json")
+		if raw, err := os.ReadFile(path); err == nil && bytes.Equal(raw, payload) {
+			return path
+		}
+	}
+	return ""
+}
+
+// copyCredential copies a credential into a probe home, readable only by its
+// owner, and returns the bytes copied.
+func copyCredential(source, target string) ([]byte, error) {
 	payload, err := os.ReadFile(source)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return os.WriteFile(target, payload, info.Mode().Perm())
+	return payload, os.WriteFile(target, payload, 0o600)
 }
 
 func fileExists(path string) bool {
