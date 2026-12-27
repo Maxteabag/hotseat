@@ -154,8 +154,10 @@ The refresh is delegated to the `claude` CLI rather than reimplemented. A
 throwaway config directory is seeded with only that profile's credentials, one
 minimal Haiku request under a two-cent budget drives the CLI's own
 refresh-and-rotate path, and the rotated credentials are backed up before they
-replace the stored copy atomically. The shared configuration and running
-sessions are never touched. If a pinned session directory already holds a newer
+replace the stored copy atomically. Rotation supersedes the old refresh token,
+so when the profile is the signed-in account its live credentials are updated
+as well; refreshing any other profile never touches the shared configuration or
+running sessions. If a pinned session directory already holds a newer
 token, that is adopted instead and no request is spent. A failed automatic
 refresh is not retried for an hour; `HOTSEAT_NO_REFRESH=1` turns the automatic
 path off entirely.

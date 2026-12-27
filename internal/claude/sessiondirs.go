@@ -64,7 +64,13 @@ func readObject(path string) map[string]any {
 
 // WritePrivate replaces a file atomically with mode 0600, never leaving a
 // readable partial behind: temp file in the same directory, fsync, chmod, rename.
-func WritePrivate(path string, payload []byte) (err error) {
+func WritePrivate(path string, payload []byte) error {
+	return writePrivateIf(path, payload, nil)
+}
+
+// writePrivateIf is WritePrivate with a last check once the new file is complete
+// and only the rename remains. When it fails, path is left as it was.
+func writePrivateIf(path string, payload []byte, check func() error) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".hotseat-*")
 	if err != nil {
 		return err
@@ -88,6 +94,11 @@ func WritePrivate(path string, payload []byte) (err error) {
 	}
 	if err = os.Chmod(name, 0o600); err != nil {
 		return err
+	}
+	if check != nil {
+		if err = check(); err != nil {
+			return err
+		}
 	}
 	return os.Rename(name, path)
 }

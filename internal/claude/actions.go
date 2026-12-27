@@ -579,7 +579,8 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 				sameAccount := candidate.Email != "" && candidate.Email == current.Email &&
 					candidate.OrgUUID == current.OrgUUID
 				if sameAccount {
-					// Refresh writers use only the canonical .lock, never activation.
+					// A refresh rotates under the canonical .lock alone. It takes activation
+					// only after releasing that, in this same order.
 					outgoing, err := lockSwitchFile(filepath.Join(store.ProfilesDir(), candidate.Alias), ".lock", deadline)
 					if err != nil {
 						return SwitchResult{}, err
@@ -597,8 +598,8 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 							return err
 						}
 						destination := filepath.Join(store.ProfilesDir(), candidate.Alias, "credentials.json")
-						// Never move an account backwards: a refresh rotates the saved
-						// profile alone, which supersedes the live copy of its token.
+						// Never move an account backwards: a refresh stores the saved profile
+						// first, so the live copy of its token can be the superseded one.
 						outgoingLive, err := DecodeObject(payload)
 						if err != nil {
 							return err

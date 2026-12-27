@@ -10,9 +10,12 @@ package claude
 // The refresh is delegated to `claude` itself rather than reimplemented: a
 // throwaway config directory is seeded with only this profile's credentials,
 // the copy is backdated so the CLI considers it expired, and one minimal request
-// drives the CLI's own refresh-and-rotate path. The shared config directory and
-// every running session are never touched. Rotation issues a new refresh token
+// drives the CLI's own refresh-and-rotate path. Rotation issues a new refresh token
 // as well, so the rotated copy is rescued to disk before anything else can fail.
+//
+// The shared config directory is left alone, with one exception: when the profile
+// is the signed-in account, its live credentials hold the token just superseded,
+// so they are updated too (see refresh_live.go).
 //
 // Before spending that request, a cheaper source is checked: the pinned session
 // directory for the same alias may already hold a newer token rotated by a
@@ -478,8 +481,26 @@ func round2(x float64) float64 {
 // Refresh brings a saved profile's access token back to full length.
 //
 // It returns a summary, or a RefreshError when nothing could be done; the
-// stored credentials are then exactly as they were.
+// stored credentials are then exactly as they were. When the profile is the
+// signed-in account, the live credentials follow the saved ones.
 func Refresh(backend Backend, alias string, opts RefreshOptions) (RefreshResult, error) {
+	result, err := refreshSaved(backend, alias, opts)
+	if err != nil {
+		return result, err
+	}
+	// The profile is refreshed and stored whatever happens here. An update that
+	// could not be made is tried again by the next refresh, which finds the saved
+	// token fresh and the live one behind it; only the first failure is reported.
+	if store, ok := backend.(ProfileStore); ok {
+		if err := syncLive(store, alias); err != nil && result.Refreshed {
+			Warn(fmt.Sprintf("hotseat: refreshed %s but could not update the live credentials: %v", alias, err))
+		}
+	}
+	return result, nil
+}
+
+// refreshSaved refreshes the saved profile alone, under its lock.
+func refreshSaved(backend Backend, alias string, opts RefreshOptions) (RefreshResult, error) {
 	now := opts.now()
 	margin := opts.margin()
 	directory, err := ProfileDir(backend, alias)
