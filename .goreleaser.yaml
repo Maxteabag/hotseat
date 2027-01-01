@@ -9,6 +9,7 @@ project_name: hotseat
 before:
   hooks:
     - go mod tidy
+    - python3 scripts/notices.py
 
 builds:
   - id: hotseat
@@ -28,6 +29,7 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
+      - THIRD_PARTY_NOTICES
       - README.md
 
 checksum:
@@ -47,6 +49,8 @@ nfpms:
     contents:
       - src: LICENSE
         dst: /usr/share/doc/hotseat/LICENSE
+      - src: THIRD_PARTY_NOTICES
+        dst: /usr/share/doc/hotseat/THIRD_PARTY_NOTICES
 
 brews:
   - name: hotseat

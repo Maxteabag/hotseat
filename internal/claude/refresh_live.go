@@ -45,6 +45,17 @@ func liveUpdate(store ProfileStore, alias string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	saved, err := matchingSaved(store, alias, live)
+	if err != nil || saved == nil || ExpiresAt(saved) <= ExpiresAt(live) {
+		return nil, err
+	}
+	live["claudeAiOauth"] = getMap(saved, "claudeAiOauth")
+	return live, nil
+}
+
+// Both directions must agree on ownership, even after a crash between
+// replacing the credentials and the separate identity file.
+func matchingSaved(store ProfileStore, alias string, live map[string]any) (map[string]any, error) {
 	liveOauth := getMap(live, "claudeAiOauth")
 	if getString(liveOauth, "accessToken") == "" {
 		return nil, nil
@@ -82,7 +93,7 @@ func liveUpdate(store ProfileStore, alias string) (map[string]any, error) {
 	}
 	// Never move an account backwards: a running session may have rotated the
 	// live token itself.
-	if getString(savedOauth, "accessToken") == "" || ExpiresAt(saved) <= ExpiresAt(live) {
+	if getString(savedOauth, "accessToken") == "" {
 		return nil, nil
 	}
 	// Older credentials do not name their account. A switch that failed between
@@ -98,10 +109,7 @@ func liveUpdate(store ProfileStore, alias string) (map[string]any, error) {
 			}
 		}
 	}
-	// Only the login is replaced; the file can hold other things, such as the
-	// tokens of MCP servers.
-	live["claudeAiOauth"] = savedOauth
-	return live, nil
+	return saved, nil
 }
 
 // syncLive brings the live credentials up to date with a profile that is the

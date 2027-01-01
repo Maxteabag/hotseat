@@ -20,3 +20,14 @@ jobs:
           go build -o "$RUNNER_TEMP/hotseat" ./cmd/hotseat
           "$RUNNER_TEMP/hotseat" --version
           python3 -I tests/activation.py "$RUNNER_TEMP/hotseat"
+      - if: always()
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          python3 scripts/notices.py
+          grep -F "golang.org/x/sys" THIRD_PARTY_NOTICES
+      - if: always() && runner.os == 'Linux'
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - if: always() && runner.os == 'macOS'
+        run: go test -race -count=1 ./internal/codex ./internal/quota

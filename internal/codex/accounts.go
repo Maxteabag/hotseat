@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -295,13 +296,18 @@ func (p *Profiles) snapshot(name string) error {
 
 // Save snapshots the live login under a name and marks it current.
 func (p *Profiles) Save(name string) error {
+	guard, err := activationLock(p.ProfilesDir())
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
 	if err := p.snapshot(name); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(p.CurrentProfileFile()), 0o777); err != nil {
 		return err
 	}
-	if err := os.WriteFile(p.CurrentProfileFile(), []byte(name), 0o644); err != nil {
+	if err := atomicWrite(p.CurrentProfileFile(), []byte(name)); err != nil {
 		return err
 	}
 	dir, _ := p.ProfileDir(name)
@@ -414,6 +420,11 @@ func (p *Profiles) List() error {
 // Switch activates a saved profile, snapshotting the live login first so an
 // unsaved refresh is never lost.
 func (p *Profiles) Switch(name string) error {
+	guard, err := activationLock(p.ProfilesDir())
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
 	target, err := p.ProfileDir(name)
 	if err != nil {
 		return err
@@ -423,29 +434,54 @@ func (p *Profiles) Switch(name string) error {
 	}
 	before := ""
 	if fileExists(p.AuthFile()) {
-		before = Describe(p.AuthFile()).AccountID
-	}
-	active := p.Current()
-	if fileExists(p.AuthFile()) && active == "" {
-		return fail("save the current login with hotseat codex-account save <name> before switching")
-	}
-	if fileExists(p.AuthFile()) && active != "" {
-		activeDir, err := p.ProfileDir(active)
+		// Capture once: never validate one account and copy a later sign-in.
+		raw, err := os.ReadFile(p.AuthFile())
 		if err != nil {
 			return err
 		}
-		saved := Describe(filepath.Join(activeDir, "auth.json"))
-		live := Describe(p.AuthFile())
-		if saved.AccountID != before ||
-			(live.Mode != "apikey" && (live.Email == "?" || saved.Email != live.Email)) {
-			return fail("live account differs from the profile marker; save it under the correct name first")
+		live := describe(raw)
+		before = live.AccountID
+		active := p.Current()
+		matches := func(alias string) bool {
+			dir, err := p.ProfileDir(alias)
+			if err != nil {
+				return false
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "auth.json"))
+			if err != nil {
+				return false
+			}
+			saved := describe(data)
+			if live.Mode == "apikey" {
+				return bytes.Equal(raw, data)
+			}
+			return live.AccountID != "" && live.Email != "?" && live.Email != "" && saved.AccountID == live.AccountID && saved.Email == live.Email
 		}
-		// A session pinned to the profile refreshes the saved copy in place, which
-		// revokes the live one. Copying that back would lock the account out.
-		if !refreshedAfter(saved, live) {
-			if err := p.snapshot(active); err != nil {
+		if !matches(active) {
+			// A crash may leave the previous marker or none. The live
+			// membership must identify exactly one saved profile.
+			var found []string
+			for _, alias := range New(p.Home).SavedProfiles() {
+				if matches(alias) {
+					found = append(found, alias)
+				}
+			}
+			if len(found) != 1 {
+				if active == "" {
+					return fail("save the current login with hotseat codex-account save <name> before switching")
+				}
+				return fail("live account differs from the profile marker; save it under the correct name first")
+			}
+			active = found[0]
+		}
+		saved := filepath.Join(p.ProfilesDir(), active, "auth.json")
+		if !refreshedAfter(Describe(saved), live) {
+			if err := atomicWrite(saved, raw); err != nil {
 				return err
 			}
+		}
+		if check, err := os.ReadFile(p.AuthFile()); err != nil || !bytes.Equal(check, raw) {
+			return fail("the active login changed while switching; try again")
 		}
 	}
 	if err := os.MkdirAll(p.ProfilesDir(), 0o777); err != nil {
@@ -454,7 +490,7 @@ func (p *Profiles) Switch(name string) error {
 	if err := atomicCopy(filepath.Join(target, "auth.json"), p.AuthFile()); err != nil {
 		return err
 	}
-	if err := os.WriteFile(p.CurrentProfileFile(), []byte(name), 0o644); err != nil {
+	if err := atomicWrite(p.CurrentProfileFile(), []byte(name)); err != nil {
 		return err
 	}
 	info := Describe(p.AuthFile())
@@ -548,6 +584,11 @@ func (p *Profiles) Login(ctx context.Context, name string, opts LoginOptions) er
 	if code != 0 {
 		return fail("Codex did not accept the new credentials; no profile saved")
 	}
+	guard, err := activationLock(p.ProfilesDir())
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
 	if fileExists(target) && !opts.Force {
 		return fail("profile was created during login; refusing to overwrite it")
 	}
@@ -797,6 +838,11 @@ func localClock(epoch *float64) string {
 
 // Remove deletes a saved profile; the live session is untouched.
 func (p *Profiles) Remove(name string) error {
+	guard, err := activationLock(p.ProfilesDir())
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
 	target, err := p.ProfileDir(name)
 	if err != nil {
 		return err
