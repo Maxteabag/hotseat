@@ -1,0 +1,159 @@
+"""Black-box interrupted-login fixtures. Pass the absolute path of a test binary."""
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+BINARY = str(Path(sys.argv.pop(1)).resolve())
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+
+
+def codex(name):
+    claims = {"email": name+"@example.org", "https://api.openai.com/auth": {"chatgpt_account_id": name}}
+    token = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return {"auth_mode":"chatgpt", "tokens":{"id_token":"fixture."+token+".fake",
+        "access_token":"old-"+name, "refresh_token":"refresh-"+name, "account_id":name},
+        "last_refresh":"2026-01-01T00:00:00Z"}
+
+
+class Activation(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.h = Path(home.name)
+        self.env = {"HOME":str(self.h), "PATH":f"{self.h}:/usr/bin:/bin", "TMPDIR":str(self.h),
+                    "HTTPS_PROXY":"http://127.0.0.1:1", "HTTP_PROXY":"http://127.0.0.1:1"}
+        self.r = self.h / ".codex"
+        self.p = self.r / "profiles"
+        for name in ("anna", "bob", "cam"):
+            write(self.p/name/"auth.json",codex(name))
+        write(self.r/"auth.json",codex("anna"))
+        (self.p/".current_profile").write_text("anna")
+
+    def run_tool(self, *args):
+        return subprocess.run([BINARY, *args], env=self.env, capture_output=True, timeout=12)
+
+    def spawn(self, *args):
+        process = subprocess.Popen([BINARY, *args], env=self.env, start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def finish():
+            if process.poll() is None:
+                os.killpg(process.pid,signal.SIGKILL)
+                process.wait()
+        self.addCleanup(finish)
+        return process
+
+    def claude(self, custom=False):
+        root=self.h/("custom" if custom else ".claude")
+        if custom:
+            self.env["CLAUDE_CONFIG_DIR"]=str(root)
+        for i,name in enumerate(("anna","bob"),1):
+            d=root/"profiles"/name
+            write(d/"credentials.json",{"claudeAiOauth":{"accessToken":name,"refreshToken":"refresh-"+name,"expiresAt":i*1000}})
+            write(d/"meta.json",{"email":name+"@example.org","orgUuid":name})
+            write(d/"oauthAccount.json",{"emailAddress":name+"@example.org","organizationUuid":name})
+        shutil.copy(root/"profiles/anna/credentials.json",root/".credentials.json")
+        write((root if custom else self.h)/".claude.json",{"oauthAccount":json.loads((root/"profiles/anna/oauthAccount.json").read_text())})
+        (root/"profiles/.current_profile").write_text("anna")
+        return root
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_interrupted_claude(self):
+        root=self.claude()
+        shutil.copy(root/"profiles/bob/credentials.json",root/".credentials.json")
+        self.assertEqual(self.run_tool("switch","bob","--yes").returncode,0)
+        self.assertEqual(json.loads((root/"profiles/anna/credentials.json").read_text())["claudeAiOauth"]["accessToken"],"anna")
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_custom_root(self):
+        root=self.claude(True)
+        write(self.h/".claude.json",{"untouched":True})
+        for name in ("bob","anna"):
+            self.assertEqual(self.run_tool("switch",name,"--yes").returncode,0)
+            self.assertEqual(json.loads((root/".claude.json").read_text())["oauthAccount"]["organizationUuid"],name)
+            self.assertEqual(json.loads((root/".credentials.json").read_text())["claudeAiOauth"]["accessToken"],name)
+        self.assertEqual(json.loads((self.h/".claude.json").read_text()),{"untouched":True})
+
+    def test_interrupted_codex(self):
+        write(self.r/"auth.json",codex("cam"))
+        for name in ("cam","anna","bob"):
+            self.assertEqual(self.run_tool("codex-account","switch",name).returncode,0)
+            self.assertEqual((self.p/".current_profile").read_text().strip(),name)
+            self.assertEqual(json.loads((self.r/"auth.json").read_text()),codex(name))
+
+    def test_codex_process_lock(self):
+        with (self.p/".activation.lock").open("w") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            ps=[self.spawn("codex-account","switch",name) for name in ("bob","cam")]
+            time.sleep(1)
+            self.assertTrue(all(p.poll() is None for p in ps))
+            self.assertEqual(json.loads((self.r/"auth.json").read_text()),codex("anna"))
+        for p in ps:
+            self.assertEqual(p.wait(timeout=10),0)
+        active=(self.p/".current_profile").read_text().strip()
+        self.assertIn(active,("bob","cam"))
+        self.assertEqual(json.loads((self.r/"auth.json").read_text()),codex(active))
+        for name in ("anna","bob","cam"):
+            self.assertEqual(json.loads((self.p/name/"auth.json").read_text()),codex(name))
+
+    def rotate(self, provider, expected):
+        self.env["HOTSEAT_SNAPSHOT_PROVIDERS"]=provider
+        fake=self.h/provider
+        fake.write_text("#!"+sys.executable+"\n"+"""
+from pathlib import Path
+import json,os,time
+codex="CODEX_HOME" in os.environ
+d=Path(os.environ["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"])
+path=d/("auth.json" if codex else ".credentials.json")
+data=json.loads(path.read_text())
+o=data["tokens" if codex else "claudeAiOauth"]
+if codex:
+    name=o["account_id"]
+    o["refresh_token"]+="+"
+    data["last_refresh"]="2027-01-01T00:00:00Z"
+else:
+    name=o["accessToken"]
+    o["accessToken"]+="+"
+    o["refreshToken"]+="+"
+    o["expiresAt"]=int((time.time()+28800)*1000)
+path.write_text(json.dumps(data))
+(Path(os.environ["HOME"])/("spent-"+name)).touch()
+time.sleep(60)
+""")
+        fake.chmod(0o755)
+        process=self.spawn("list","--json")
+        until=time.monotonic()+12
+        while time.monotonic()<until and len(list(self.h.glob("spent-*")))<expected:
+            time.sleep(.03)
+        self.assertEqual(len(list(self.h.glob("spent-*"))),expected)
+        os.killpg(process.pid,signal.SIGTERM)
+        process.wait(timeout=7)
+
+    def test_codex_term(self):
+        self.rotate("codex",3)
+        for d in [self.r,self.p/"anna",self.p/"bob",self.p/"cam"]:
+            self.assertTrue(json.loads((d/"auth.json").read_text())["tokens"]["refresh_token"].endswith("+"))
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_claude_term(self):
+        root=self.claude()
+        self.rotate("claude",2)
+        for file in [root/".credentials.json",root/"profiles/anna/credentials.json",root/"profiles/bob/credentials.json"]:
+            self.assertTrue(json.loads(file.read_text())["claudeAiOauth"]["refreshToken"].endswith("+"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
