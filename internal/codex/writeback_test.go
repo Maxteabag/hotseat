@@ -165,3 +165,35 @@ func TestRecoveryOnlyReplacesTheSpentBytes(t *testing.T) {
 	}
 	f.expect(f.profiles.AuthFile(), newer, "a second recovery changed the live login")
 }
+
+func TestActiveProbeIsSkippedAndConflictingIdentityIsKeptAside(t *testing.T) {
+	f := newWritebackFixture(t)
+	profiles := f.profiles.ProfilesDir()
+	dir := filepath.Join(f.home, ".hotseat-probes", "codex-limits-fixture")
+	if err := privateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := markProbe(dir, f.original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marker.Close()
+	f.write(filepath.Join(dir, "auth.json"), dated("other@example.com", "other", "second", "2026-01-02T00:00:00Z"))
+	if err := recoverBeforeRead(profiles); err != nil {
+		t.Fatal(err)
+	}
+	if !isDir(dir) || isDir(recoveryDir(profiles)) {
+		t.Fatal("took a copy from a running probe")
+	}
+	if err := marker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverBeforeRead(profiles); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(f.profiles.AuthFile(), f.original, "a different account changed the current login")
+	files, err := filepath.Glob(filepath.Join(recoveryDir(profiles), "*.json"))
+	if err != nil || len(files) != 1 || len(f.warnings) == 0 {
+		t.Fatal("expected conflicting recovery file and warning")
+	}
+}

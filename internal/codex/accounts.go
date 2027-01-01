@@ -425,6 +425,7 @@ func (p *Profiles) Switch(name string) error {
 		return err
 	}
 	defer guard.Close()
+	recoverProbes(p.ProfilesDir())
 	if err := recoverLocked(p.ProfilesDir()); err != nil {
 		return err
 	}

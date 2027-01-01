@@ -45,3 +45,7 @@ func activationLock(profiles string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+func lockProbe(marker *os.File) error {
+	return unix.Flock(int(marker.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+}

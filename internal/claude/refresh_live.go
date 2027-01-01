@@ -59,7 +59,7 @@ func liveUpdate(store ProfileStore, alias string) (map[string]any, error) {
 func matchingSaved(store ProfileStore, alias string, live map[string]any) (map[string]any, error) {
 	// A switch in progress (or interrupted) makes the identity unreliable.
 	// In particular a session can rotate the new token before recovery.
-	if _, err := os.Lstat(filepath.Join(store.ProfilesDir(), ".switching")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(store.ProfilesDir(), ".switching")); !os.IsNotExist(err) && (err != nil || !legacyConfirmed(store)) {
 		return nil, err
 	}
 	liveOauth := getMap(live, "claudeAiOauth")

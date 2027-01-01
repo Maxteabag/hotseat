@@ -139,7 +139,7 @@ class Activation(unittest.TestCase):
         self.assertEqual(child.wait(timeout=5),0)
         self.assertEqual(json.loads((self.r/"auth.json").read_text()),codex("bob"))
 
-    def lock_during_writeback(self, seconds, stop=False):
+    def lock_during_writeback(self, seconds, stop=False, hard=False):
         self.env["HOTSEAT_SNAPSHOT_PROVIDERS"]="codex"
         tool=self.h/"codex"
         tool.write_text("#!"+sys.executable+"\n"+"""
@@ -159,6 +159,9 @@ else:
     path.write_text(json.dumps(data))
     (root/("spent-"+name)).touch()
 """)
+        if hard:
+            # Stop the entire process group before the RPC returns.
+            tool.write_text(tool.read_text()+"    import time; time.sleep(60)\n")
         tool.chmod(0o755)
         with (self.p/".activation.lock").open("w") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
@@ -169,7 +172,7 @@ else:
             self.assertEqual(len(list(self.h.glob("spent-*"))),3)
             time.sleep(seconds)
             if stop:
-                child.terminate()
+                os.killpg(child.pid,signal.SIGKILL if hard else signal.SIGTERM)
                 child.wait(timeout=7)
         child.wait(timeout=12)
         if stop:
@@ -201,6 +204,49 @@ else:
         write(root/".credentials.json",fresh)
         self.assertEqual(self.run_tool("switch","anna","--yes").returncode,0)
         self.assertEqual(json.loads((root/"profiles/bob/credentials.json").read_text()),fresh)
+
+    def test_missing_id_and_damaged_receipt_do_not_block_recovery(self):
+        import hashlib
+        # The bytes identify an older login even when Codex did not write a workspace id.
+        path=self.p/"bob/auth.json"
+        saved=codex("bob")
+        del saved["tokens"]["account_id"]
+        write(path,saved)
+        directory=self.r/".hotseat-recovery"
+        directory.mkdir(mode=0o700)
+        broken=directory/("0"*64+"-"+"0"*64+".json")
+        broken.touch(mode=0o600)
+        spent=hashlib.sha256(path.read_bytes()).hexdigest()
+        saved["tokens"]["refresh_token"]+="+"
+        data=json.dumps(saved).encode()
+        receipt=directory/(spent+"-"+hashlib.sha256(data).hexdigest()+".json")
+        write(receipt,saved)
+        fake=self.h/"codex"
+        fake.write_text("#!"+sys.executable+"\nimport os,pathlib\np=pathlib.Path(os.environ['CODEX_HOME'])/'auth.json'\nif 'refresh-bob+' in p.read_text(): (pathlib.Path(os.environ['HOME'])/'seen').touch()\n")
+        fake.chmod(0o755)
+        self.env["HOTSEAT_SNAPSHOT_PROVIDERS"]="codex"
+        read=self.run_tool("list","--json")
+        self.assertTrue((self.h/"seen").is_file())
+        self.assertIn(b"recovery",read.stderr)
+        self.assertTrue(broken.exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.run_tool("codex-account","switch","bob").returncode,0)
+        self.assertEqual(json.loads((self.r/"auth.json").read_text()),saved)
+        self.assertEqual(self.run_tool("codex-account","switch","anna").returncode,0)
+
+    def test_hard_stop_before_writeback(self):
+        self.lock_during_writeback(0,stop=True,hard=True)
+        self.assertFalse(list(self.r.glob(".hotseat-probes/codex-limits-*")))
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_legacy_claude_refresh_matches_live_after_identity_confirmation(self):
+        root=self.claude()
+        (root/"profiles/bob/oauthAccount.json").unlink()
+        self.assertEqual(self.run_tool("switch","bob","--yes").returncode,0)
+        write(self.h/".claude.json",{"oauthAccount":{"emailAddress":"bob@example.org","organizationUuid":"bob"}})
+        self.rotate("claude",2)
+        current=json.loads((root/".credentials.json").read_text())
+        self.assertEqual(current["claudeAiOauth"]["refreshToken"],"refresh-bob+")
 
     def test_writeback_lock_timeout_keeps_copy(self):
         with (self.p/".activation.lock").open("w") as lock:

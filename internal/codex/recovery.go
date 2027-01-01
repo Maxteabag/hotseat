@@ -38,17 +38,22 @@ func recoveryDir(profiles string) string {
 // receipt is addressed by the exact credential spent, never by a path
 // supplied by a probe, an alias, or just an account's email address.
 func checkpoint(profiles string, spent, fresh []byte) (string, error) {
+	return saveCheckpoint(profiles, sha256.Sum256(spent), fresh)
+}
+
+func saveCheckpoint(profiles string, spent [sha256.Size]byte, fresh []byte) (string, error) {
 	dir := recoveryDir(profiles)
 	if err := privateDir(dir); err != nil {
 		return "", err
 	}
-	name := filepath.Join(dir, fmt.Sprintf("%x-%x.json", sha256.Sum256(spent), sha256.Sum256(fresh)))
+	name := filepath.Join(dir, fmt.Sprintf("%x-%x.json", spent, sha256.Sum256(fresh)))
 	return name, atomicWrite(name, fresh)
 }
 
 // Take the lock only if there is work to recover. In particular, a busy
 // switch must not keep an ordinary quota probe from starting.
 func recoverBeforeRead(profiles string) error {
+	recoverProbes(profiles)
 	entries, err := os.ReadDir(recoveryDir(profiles))
 	if os.IsNotExist(err) {
 		return nil
@@ -106,30 +111,33 @@ func recoverLocked(profiles string) error {
 			continue
 		}
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-			return fail("unsafe Codex recovery file")
+			Warn("hotseat: unsafe Codex recovery file left untouched")
+			continue
 		}
 		fresh, err := os.ReadFile(path)
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil || sum != fmt.Sprintf("%x.json", sha256.Sum256(fresh)) || !holdsCredential(fresh) {
-			return fail("incomplete Codex recovery file")
+			Warn("hotseat: incomplete Codex recovery file left untouched")
+			continue
 		}
-		restored := false
+		restored, keep := false, false
 		for _, target := range targets {
 			fi, err := os.Lstat(target)
 			if os.IsNotExist(err) {
 				continue
 			}
-			if err != nil {
-				return err
-			}
-			if !fi.Mode().IsRegular() {
+			if err != nil || !fi.Mode().IsRegular() {
+				Warn("hotseat: skipped an inaccessible Codex profile during recovery")
+				keep = true
 				continue
 			}
 			current, err := os.ReadFile(target)
 			if err != nil {
-				return err
+				Warn("hotseat: could not read a Codex profile during recovery")
+				keep = true
+				continue
 			}
 			if bytes.Equal(current, fresh) {
 				restored = true
@@ -139,19 +147,29 @@ func recoverLocked(profiles string) error {
 				continue
 			}
 			old, next := describe(current), describe(fresh)
-			if old.AccountID == "" || old.Email == "" || old.AccountID != next.AccountID || old.Email != next.Email {
-				return fail("the recovered Codex login does not match the saved account")
+			// The spent bytes matched exactly. Missing claims are common on
+			// older logins. Only an explicit disagreement rules out recovery.
+			if conflict(old.AccountID, next.AccountID) || conflict(old.Email, next.Email) {
+				Warn("hotseat: Codex recovery file names a different account, left untouched")
+				keep = true
+				continue
 			}
 			if err := atomicWrite(target, fresh); err != nil {
-				return err
+				Warn("hotseat: could not update a profile, kept its Codex recovery file")
+				keep = true
+				continue
 			}
 			restored = true
 		}
-		if restored {
+		if restored && !keep {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				return err
+				Warn("hotseat: could not remove a completed Codex recovery file")
 			}
 		}
 	}
 	return nil
+}
+
+func conflict(a, b string) bool {
+	return a != "" && a != "?" && b != "" && b != "?" && a != b
 }

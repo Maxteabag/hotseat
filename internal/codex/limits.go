@@ -67,7 +67,14 @@ func (p *execProcess) Wait() error       { return <-p.done }
 
 // SpawnCommand is the Spawner used when none is injected.
 func SpawnCommand(ctx context.Context, argv []string, env []string) (Process, error) {
+	return spawnProbe(ctx, argv, env, nil)
+}
+
+func spawnProbe(ctx context.Context, argv, env []string, marker *os.File) (Process, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	if marker != nil {
+		cmd.ExtraFiles = []*os.File{marker}
+	}
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -229,9 +236,18 @@ func (c *Codex) readProfile(ctx context.Context, auth string) (json.RawMessage, 
 	if err != nil {
 		return nil, err
 	}
+	// The reader and its child hold the same marker until the probe
+	// ends. Another reader can safely recognize an abandoned probe.
+	marker, err := markProbe(probeDir, original)
+	if err != nil {
+		return nil, err
+	}
+	defer marker.Close()
 	spawn := c.Spawn
 	if spawn == nil {
-		spawn = SpawnCommand
+		spawn = func(ctx context.Context, argv, env []string) (Process, error) {
+			return spawnProbe(ctx, argv, env, marker)
+		}
 	}
 	timeout := c.rpcTimeout
 	if timeout == 0 {
