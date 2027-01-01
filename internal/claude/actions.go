@@ -545,7 +545,7 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 	}
 
 	// One acquisition budget spans activation and each sequential profile lock.
-	// Root routing deliberately remains unchanged (custom-root bug: backlog 46).
+	// Keep the live credentials and identity under the same configured root.
 	deadline := time.Now().Add(activationWait)
 	activation, err := lockSwitchFile(store.ProfilesDir(), ".activation.lock", deadline)
 	if err != nil {
@@ -604,7 +604,11 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 						if err != nil {
 							return err
 						}
-						if ExpiresAt(readObject(destination)) > ExpiresAt(outgoingLive) {
+						stored, err := matchingSaved(store, candidate.Alias, outgoingLive)
+						if err != nil {
+							return err
+						}
+						if stored == nil || ExpiresAt(stored) > ExpiresAt(outgoingLive) {
 							return nil
 						}
 						return WritePrivate(destination, payload)
@@ -640,7 +644,7 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 	}
 
 	if _, err := os.Stat(identityFile); err == nil {
-		config := filepath.Join(HomeDir(), ".claude.json")
+		config := IdentityFile(store.Root())
 		if err := replaceIdentity(config, identityFile); err != nil {
 			return SwitchResult{}, actionErrorf(err, "Switched credentials but could not update identity: %v", err)
 		}

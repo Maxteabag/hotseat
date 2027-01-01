@@ -178,6 +178,12 @@ func preserveRefreshed(temporary, source, profilesDir string, original []byte) {
 		Warn(fmt.Sprintf("hotseat: the Codex probe left an incomplete credential; keeping %s", source))
 		return
 	}
+	guard, err := activationLock(profilesDir)
+	if err != nil {
+		Warn("hotseat: unable to lock saved profiles during a Codex credential update")
+		return
+	}
+	defer guard.Close()
 	current, err := os.ReadFile(source)
 	if err != nil {
 		return
@@ -199,6 +205,21 @@ func preserveRefreshed(temporary, source, profilesDir string, original []byte) {
 		// The rotated token exists only in the temp copy that is about to be
 		// removed; say so rather than lock the account out silently.
 		Warn(fmt.Sprintf("hotseat: could not store the refreshed Codex token for %s: %v", target, err))
+		return
+	}
+	// Compare skips the saved twin of the live login. Update that twin only
+	// while it still holds the exact spent credential, never a newer one.
+	live := filepath.Join(filepath.Dir(profilesDir), "auth.json")
+	if target == live {
+		if twin := profileHolding(profilesDir, original); twin != "" {
+			if err := atomicWrite(twin, fresh); err != nil {
+				Warn("hotseat: could not update the matching saved profile")
+			}
+		}
+	} else if old, err := os.ReadFile(live); err == nil && bytes.Equal(old, original) {
+		if err := atomicWrite(live, fresh); err != nil {
+			Warn("hotseat: could not update the matching live login")
+		}
 	}
 }
 

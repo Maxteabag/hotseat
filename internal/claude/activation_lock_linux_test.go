@@ -257,7 +257,7 @@ func TestActivationReleasesAfterHolderDeathAndRejectsReboundOrSymlink(t *testing
 	}
 }
 
-func TestSwitchUncontendedCustomRootRoutingRemainsLegacy(t *testing.T) {
+func TestSwitchKeepsCustomIdentityInItsRoot(t *testing.T) {
 	f := newSwitchFixture(t)
 	custom := filepath.Join(f.home, "custom")
 	t.Setenv("CLAUDE_CONFIG_DIR", custom)
@@ -265,20 +265,20 @@ func TestSwitchUncontendedCustomRootRoutingRemainsLegacy(t *testing.T) {
 	target := filepath.Join(custom, "profiles", "other")
 	writeJSON(t, filepath.Join(target, "credentials.json"), credentialsFixture("CUSTOM", future))
 	writeJSON(t, filepath.Join(target, "oauthAccount.json"), map[string]any{"emailAddress": "custom@example.invalid", "organizationUuid": "custom-org"})
-	before, err := os.ReadFile(filepath.Join(custom, ".claude.json"))
+	before, err := os.ReadFile(filepath.Join(f.home, ".claude.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Switch(NewLinuxBackend(custom), "other", 0, true); err != nil {
 		t.Fatal(err)
 	}
-	after, _ := os.ReadFile(filepath.Join(custom, ".claude.json"))
+	after, _ := os.ReadFile(filepath.Join(f.home, ".claude.json"))
 	if string(after) != string(before) {
-		t.Fatal("934 changed custom-root identity routing")
+		t.Fatal("changed the default identity during custom-root switch")
 	}
-	identity := getMap(readJSONFile(t, filepath.Join(f.home, ".claude.json")), "oauthAccount")
+	identity := getMap(readJSONFile(t, filepath.Join(custom, ".claude.json")), "oauthAccount")
 	if getString(identity, "organizationUuid") != "custom-org" {
-		t.Fatal("legacy HOME identity write changed; backlog 46 is separate")
+		t.Fatal("did not update the custom identity")
 	}
 }
 

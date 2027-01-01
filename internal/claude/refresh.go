@@ -88,6 +88,8 @@ type RunCLI func(*exec.Cmd) error
 // honour the margin, run the real `claude` on PATH, use the wall clock and the
 // real pinned-session root.
 type RefreshOptions struct {
+	// Context cancels the CLI, never the write-back of an already rotated login.
+	Context context.Context
 	// Force refreshes even when the token is still comfortably valid.
 	Force bool
 	// Margin overrides RefreshMarginS (seconds) when non-nil.
@@ -352,7 +354,7 @@ func RefreshCommand(claude string) []string {
 		"--output-format", "stream-json", "--verbose", "--system-prompt", "Reply only OK.", "Reply OK."}
 }
 
-func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, claude string, now float64) (map[string]any, error) {
+func refreshViaCLI(parent context.Context, directory string, credentials map[string]any, run RunCLI, claude string, now float64) (map[string]any, error) {
 	identity := filepath.Join(directory, "oauthAccount.json")
 	work, err := os.MkdirTemp("", "hotseat-refresh-")
 	if err != nil {
@@ -392,7 +394,10 @@ func refreshViaCLI(directory string, credentials map[string]any, run RunCLI, cla
 	}
 
 	env := withEnv(StripBlockedEnv(os.Environ()), "CLAUDE_CONFIG_DIR", work)
-	ctx, cancel := context.WithTimeout(context.Background(), CLITimeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, CLITimeout)
 	defer cancel()
 	argv := RefreshCommand(claude)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -537,7 +542,7 @@ func refreshSaved(backend Backend, alias string, opts RefreshOptions) (RefreshRe
 		return result, nil
 	}
 
-	rotated, err := refreshViaCLI(directory, credentials, opts.run(), opts.claude(), now)
+	rotated, err := refreshViaCLI(opts.Context, directory, credentials, opts.run(), opts.claude(), now)
 	if err != nil {
 		return RefreshResult{}, err
 	}

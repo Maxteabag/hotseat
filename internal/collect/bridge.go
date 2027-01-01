@@ -142,11 +142,11 @@ func (b *Bridge) runningSessions() int {
 	return claude.RunningSessions()
 }
 
-func (b *Bridge) refresh(backend claude.Backend, account *claude.Account) error {
+func (b *Bridge) refresh(ctx context.Context, backend claude.Backend, account *claude.Account) error {
 	if b.AutoRefresh != nil {
 		return b.AutoRefresh(backend, account)
 	}
-	_, err := claude.Auto(backend, account, claude.RefreshOptions{})
+	_, err := claude.Auto(backend, account, claude.RefreshOptions{Context: ctx})
 	return err
 }
 
@@ -240,7 +240,7 @@ func (b *Bridge) claudeRow(ctx context.Context, backend claude.Backend, account 
 		return row
 	}
 	if claude.Expired(account, b.now(), 0) {
-		if err := b.refresh(backend, &account); err != nil {
+		if err := b.refresh(ctx, backend, &account); err != nil {
 			row.Error = "Access token expired; refresh failed: " + err.Error()
 			return row
 		}

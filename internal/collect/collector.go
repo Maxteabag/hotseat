@@ -206,11 +206,11 @@ func (c *Collector) headerProbe(ctx context.Context, token string) (quota.Header
 	return quota.Probe(ctx, token)
 }
 
-func (c *Collector) refresh(backend claude.Backend, account *claude.Account) error {
+func (c *Collector) refresh(ctx context.Context, backend claude.Backend, account *claude.Account) error {
 	if c.AutoRefresh != nil {
 		return c.AutoRefresh(backend, account)
 	}
-	_, err := claude.Auto(backend, account, claude.RefreshOptions{})
+	_, err := claude.Auto(backend, account, claude.RefreshOptions{Context: ctx})
 	return err
 }
 
@@ -429,7 +429,7 @@ func (c *Collector) probe(ctx context.Context, account *claude.Account) (*quota.
 	if claude.Expired(*account, c.now(), 0) {
 		// Never send a dead token to the API. Bring the profile back through
 		// the CLI first; if that cannot be done, say why and stop there.
-		if err := c.refresh(c.backend(), account); err != nil {
+		if err := c.refresh(ctx, c.backend(), account); err != nil {
 			return fail("Access token expired; refresh failed: "+err.Error(), err)
 		}
 	}
