@@ -425,6 +425,9 @@ func (p *Profiles) Switch(name string) error {
 		return err
 	}
 	defer guard.Close()
+	if err := recoverLocked(p.ProfilesDir()); err != nil {
+		return err
+	}
 	target, err := p.ProfileDir(name)
 	if err != nil {
 		return err
@@ -622,6 +625,9 @@ func probeArgv() []string {
 // ProbeCredentials runs an isolated test request against OpenAI to check token
 // validity and live quota.
 func (p *Profiles) ProbeCredentials(ctx context.Context, authPath, profileName string) (result ProbeResult) {
+	if err := recoverBeforeRead(p.ProfilesDir()); err != nil {
+		return ProbeResult{Status: "error", Error: "A renewed Codex login is waiting to be saved."}
+	}
 	if !fileExists(authPath) {
 		return ProbeResult{Status: "error", Error: "credentials not found: " + authPath}
 	}

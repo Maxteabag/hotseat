@@ -206,6 +206,11 @@ func (r *rpc) close() {
 // home. The profile's auth.json is copied into a fresh mode-700 CODEX_HOME;
 // if the app-server refreshed the token, the refreshed file is copied back.
 func (c *Codex) readProfile(ctx context.Context, auth string) (json.RawMessage, error) {
+	if c.TempDir == "" {
+		if err := privateDir(c.tempDir()); err != nil {
+			return nil, err
+		}
+	}
 	probeDir, err := os.MkdirTemp(c.tempDir(), "codex-limits-")
 	if err != nil {
 		return nil, err
@@ -412,6 +417,10 @@ func summarize(name, email string, payload json.RawMessage) Row {
 // credential are skipped; a profile whose probe fails is an error row. Rows
 // are sorted with errors last, then by soonest reset.
 func (c *Codex) Compare(ctx context.Context, names []string) []Row {
+	if err := recoverBeforeRead(c.ProfilesDir()); err != nil {
+		msg := "A renewed Codex login is waiting to be saved. Try again later."
+		return []Row{{Name: LiveName, Error: &msg}}
+	}
 	explicit := len(names) > 0
 	if !explicit {
 		names = c.SavedProfiles()

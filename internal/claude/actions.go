@@ -605,6 +605,11 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 	// Snapshot the outgoing account first, but only into a profile that already
 	// holds that same account. Writing it anywhere else destroys a live token.
 	pending := filepath.Join(store.ProfilesDir(), ".switching")
+	if legacyConfirmed(store) {
+		if err := os.Remove(pending); err != nil {
+			return SwitchResult{}, err
+		}
+	}
 	if _, err := os.Lstat(pending); err == nil {
 		if err := rescueInterrupted(store, live); err != nil {
 			return SwitchResult{}, err
@@ -709,9 +714,12 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 		return SwitchResult{}, actionErrorf(err, "Switched, but the active-profile marker is now wrong: %v", err)
 	}
 
-	// With no identity file the old identity is still present, so keep
-	// the guard until a later switch establishes a complete pair.
-	if identityErr == nil {
+	// Keep the guard until Claude has supplied a matching identity.
+	if errors.Is(identityErr, os.ErrNotExist) {
+		if err := WritePrivate(pending, []byte(awaitingIdentity+alias)); err != nil {
+			return SwitchResult{}, err
+		}
+	} else if identityErr == nil {
 		if err := os.Remove(pending); err != nil {
 			return SwitchResult{}, err
 		}

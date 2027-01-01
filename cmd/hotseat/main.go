@@ -32,6 +32,7 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	codex.ObserveShutdown(ctx)
 	code := newApp().run(ctx, os.Args[1:])
 	if code != 0 && ctx.Err() != nil {
 		code = 130

@@ -179,6 +179,19 @@ func preserveRefreshed(temporary, source, profilesDir string, original []byte) b
 		Warn(fmt.Sprintf("hotseat: the Codex probe left an incomplete credential; keeping %s", source))
 		return true
 	}
+	receipt, err := checkpoint(profilesDir, original, fresh)
+	if err != nil {
+		// Even when durable staging fails, the original probe directory
+		// remains private and outside the system temporary directory.
+		return saveRotation(temporary, source, profilesDir, original, fresh)
+	}
+	if saveRotation(receipt, source, profilesDir, original, fresh) {
+		_ = os.Remove(receipt)
+	}
+	return true
+}
+
+func saveRotation(temporary, source, profilesDir string, original, fresh []byte) bool {
 	guard, err := activationLock(profilesDir)
 	if err != nil {
 		Warn(fmt.Sprintf("hotseat: could not lock the profiles; the refreshed credential is still at %s", temporary))
@@ -213,11 +226,13 @@ func preserveRefreshed(temporary, source, profilesDir string, original []byte) b
 		if twin := profileHolding(profilesDir, original); twin != "" {
 			if err := atomicWrite(twin, fresh); err != nil {
 				Warn("hotseat: could not update the matching saved profile")
+				return false
 			}
 		}
 	} else if old, err := os.ReadFile(live); err == nil && bytes.Equal(old, original) {
 		if err := atomicWrite(live, fresh); err != nil {
 			Warn("hotseat: could not update the matching live login")
+			return false
 		}
 	}
 	return true

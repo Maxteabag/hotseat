@@ -139,11 +139,77 @@ class Activation(unittest.TestCase):
         self.assertEqual(child.wait(timeout=5),0)
         self.assertEqual(json.loads((self.r/"auth.json").read_text()),codex("bob"))
 
+    def lock_during_writeback(self, seconds, stop=False):
+        self.env["HOTSEAT_SNAPSHOT_PROVIDERS"]="codex"
+        tool=self.h/"codex"
+        tool.write_text("#!"+sys.executable+"\n"+"""
+from pathlib import Path
+import json,os
+root=Path(os.environ["HOME"])
+path=Path(os.environ["CODEX_HOME"])/"auth.json"
+data=json.loads(path.read_text())
+tokens=data["tokens"]
+name=tokens["account_id"]
+if (root/"retry").exists():
+    if tokens["refresh_token"].endswith("+"):
+        (root/("usable-"+name)).touch()
+else:
+    tokens["refresh_token"]+="+"
+    data["last_refresh"]="2027-01-01T00:00:00Z"
+    path.write_text(json.dumps(data))
+    (root/("spent-"+name)).touch()
+""")
+        tool.chmod(0o755)
+        with (self.p/".activation.lock").open("w") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            child=self.spawn("list","--json")
+            deadline=time.monotonic()+12
+            while time.monotonic()<deadline and len(list(self.h.glob("spent-*")))<3:
+                time.sleep(.03)
+            self.assertEqual(len(list(self.h.glob("spent-*"))),3)
+            time.sleep(seconds)
+            if stop:
+                child.terminate()
+                child.wait(timeout=7)
+        child.wait(timeout=12)
+        if stop:
+            self.assertFalse(list(self.h.glob("codex-limits-*")))
+            # The next read must restore the rotated bytes before any new request.
+            (self.h/"retry").touch()
+            self.run_tool("list","--json")
+            self.assertEqual(len(list(self.h.glob("usable-*"))),3)
+        for d in [self.r,self.p/"anna",self.p/"bob",self.p/"cam"]:
+            with self.subTest(profile=d.name):
+                self.assertTrue(json.loads((d/"auth.json").read_text())["tokens"]["refresh_token"].endswith("+"))
+
+    def test_busy_ordinary(self):
+        self.lock_during_writeback(4)
+
+    def test_busy_long(self):
+        self.lock_during_writeback(90)
+
+    def test_busy_interrupted(self):
+        self.lock_during_writeback(1,stop=True)
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_legacy_claude_identity_restored(self):
+        root=self.claude()
+        (root/"profiles/bob/oauthAccount.json").unlink()
+        self.assertEqual(self.run_tool("switch","bob","--yes").returncode,0)
+        write(self.h/".claude.json",{"oauthAccount":{"emailAddress":"bob@example.org","organizationUuid":"bob"}})
+        fresh={"claudeAiOauth":{"accessToken":"bob+","refreshToken":"refresh-bob+","expiresAt":3000}}
+        write(root/".credentials.json",fresh)
+        self.assertEqual(self.run_tool("switch","anna","--yes").returncode,0)
+        self.assertEqual(json.loads((root/"profiles/bob/credentials.json").read_text()),fresh)
+
     def test_writeback_lock_timeout_keeps_copy(self):
         with (self.p/".activation.lock").open("w") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             self.rotate("codex",3)
-            self.assertEqual(len(list(self.h.glob("codex-limits-*/auth.json"))),3)
+            kept=list((self.r/".hotseat-recovery").glob("*.json"))
+            self.assertEqual(len(kept),3)
+            self.assertTrue(all(f.stat().st_mode & 0o777 == 0o600 for f in kept))
+            self.assertFalse(list(self.h.glob("codex-limits-*")))
 
     @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
     def test_claude_term_during_renewal(self):

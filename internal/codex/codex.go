@@ -84,7 +84,7 @@ type Codex struct {
 	HTTP *http.Client
 	// Which locates executables; nil uses exec.LookPath.
 	Which func(string) (string, error)
-	// TempDir hosts the per-profile probe homes; "" uses os.TempDir().
+	// TempDir overrides the private per-profile probe directory.
 	TempDir string
 
 	now        func() time.Time
@@ -130,7 +130,7 @@ func (c *Codex) tempDir() string {
 	if c.TempDir != "" {
 		return c.TempDir
 	}
-	return os.TempDir()
+	return filepath.Join(c.Home, ".hotseat-probes")
 }
 
 func (c *Codex) httpClient() *http.Client {

@@ -22,14 +22,16 @@ func activationLock(profiles string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Leave time to retain the copy before a stopped Host's final KILL.
-	deadline := time.Now().Add(2 * time.Second)
+	var deadline time.Time
 	for {
 		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+		if stopping.Load() && deadline.IsZero() {
+			deadline = time.Now().Add(2 * time.Second)
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) || (!deadline.IsZero() && time.Now().After(deadline)) {
 			f.Close()
 			return nil, err
 		}

@@ -145,3 +145,23 @@ func TestSwitchKeepsATokenThePinnedSessionRefreshed(t *testing.T) {
 	}
 	f.expect(f.saved("live"), refreshed, "the revoked live token replaced the refreshed one")
 }
+
+func TestRecoveryOnlyReplacesTheSpentBytes(t *testing.T) {
+	f := newWritebackFixture(t)
+	fresh := dated("live@example.com", "live", "next", "2026-01-02T00:00:00Z")
+	newer := dated("live@example.com", "live", "newest", "2026-01-03T00:00:00Z")
+	d := f.profiles.ProfilesDir()
+	if _, err := checkpoint(d, f.original, fresh); err != nil {
+		t.Fatal(err)
+	}
+	f.write(f.profiles.AuthFile(), newer)
+	if err := recoverBeforeRead(d); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(f.profiles.AuthFile(), newer, "the live session had moved on")
+	f.expect(f.saved("live"), fresh, "the twin still held the spent login")
+	if err := recoverBeforeRead(d); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(f.profiles.AuthFile(), newer, "a second recovery changed the live login")
+}
