@@ -14,6 +14,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -225,6 +228,25 @@ func (c *Collector) modelUsage() *claude.ModelSummary {
 	return claude.RecentByModel(claude.DefaultDays, "", time.Time{})
 }
 
+// Embedders may request quota only for the listed providers. An explicitly
+// empty list means no providers. Standalone Hotseat keeps its usual behavior.
+func scopedSnapshot() bool {
+	_, set := os.LookupEnv("HOTSEAT_SNAPSHOT_PROVIDERS")
+	return set
+}
+
+func included(provider string) bool {
+	list, set := os.LookupEnv("HOTSEAT_SNAPSHOT_PROVIDERS")
+	return !set || slices.Contains(strings.Split(list, ","), provider)
+}
+
+func claudeAccounts(backend claude.Backend) ([]claude.Account, error) {
+	if !included("claude") {
+		return nil, nil
+	}
+	return backend.Accounts()
+}
+
 // --- building ---------------------------------------------------------------
 
 // Build probes every account and returns a fresh snapshot. It fails only when
@@ -234,7 +256,7 @@ func (c *Collector) Build(ctx context.Context) (Snapshot, error) {
 		return c.build(ctx)
 	}
 	backend := c.backend()
-	accounts, err := backend.Accounts()
+	accounts, err := claudeAccounts(backend)
 	var fatal *string
 	if err != nil {
 		accounts = nil
@@ -284,6 +306,9 @@ func (c *Collector) Build(ctx context.Context) (Snapshot, error) {
 // which is not something a refresh timer should do; the windows are hourly and
 // weekly, so a reading up to half an hour old is still useful.
 func (c *Collector) codexOverview(ctx context.Context) *codex.Overview {
+	if !included("codex") {
+		return nil
+	}
 	overview, err := c.codex().Overview(ctx, true, codex.LimitsTTL)
 	if err != nil {
 		return nil
@@ -414,7 +439,7 @@ func (c *Collector) probe(ctx context.Context, account *claude.Account) (*quota.
 		return &summary, nil, nil
 	}
 	var usageErr *quota.UsageError
-	if !errors.As(first, &usageErr) {
+	if scopedSnapshot() || !errors.As(first, &usageErr) {
 		return fail(first.Error(), first)
 	}
 	headers, err := c.headerProbe(ctx, account.Token)

@@ -168,7 +168,7 @@ func (b *Bridge) Snapshot(ctx context.Context, refresh bool) (tui.Snapshot, erro
 func (b *Bridge) Rows(ctx context.Context, refresh bool) (RowSnapshot, error) {
 	backend := b.backend()
 	result := RowSnapshot{Accounts: []Row{}, GeneratedAt: b.now(), Errors: []string{}, Sessions: b.runningSessions()}
-	accounts, err := backend.Accounts()
+	accounts, err := claudeAccounts(backend)
 	if err != nil {
 		accounts = nil
 		result.Errors = append(result.Errors, "Claude discovery: "+err.Error())
@@ -180,11 +180,15 @@ func (b *Bridge) Rows(ctx context.Context, refresh bool) (RowSnapshot, error) {
 	group, gctx := errgroup.WithContext(ctx)
 	group.SetLimit(SnapshotWorkers)
 	group.Go(func() error {
-		codexRows, codexErr = b.codexRows(gctx, refresh)
+		if included("codex") {
+			codexRows, codexErr = b.codexRows(gctx, refresh)
+		}
 		return nil
 	})
 	group.Go(func() error {
-		museRows, museErr = b.museRows(gctx)
+		if included("muse") {
+			museRows, museErr = b.museRows(gctx)
+		}
 		return nil
 	})
 	for i := range accounts {
@@ -283,7 +287,7 @@ func (b *Bridge) codexRows(ctx context.Context, refresh bool) ([]Row, string) {
 		return nil, "Codex discovery: " + err.Error()
 	}
 	credits := map[string]codex.Balance{}
-	if refresh {
+	if refresh && !scopedSnapshot() {
 		balances, err := source.Balances(ctx, nil)
 		if err != nil {
 			return nil, "Codex discovery: " + err.Error()
