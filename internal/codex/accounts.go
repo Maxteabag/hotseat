@@ -456,7 +456,9 @@ func (p *Profiles) Switch(name string) error {
 				return false
 			}
 			saved := describe(data)
-			if live.Mode == "apikey" {
+			// Older renewable logins may omit the workspace or address.
+			// Only an exact copy can establish the outgoing profile then.
+			if live.Mode == "apikey" || live.Refreshable && (live.AccountID == "" || live.Email == "?" || live.Email == "") {
 				return bytes.Equal(raw, data)
 			}
 			return live.AccountID != "" && live.Email != "?" && live.Email != "" && saved.AccountID == live.AccountID && saved.Email == live.Email
