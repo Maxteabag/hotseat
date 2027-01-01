@@ -210,7 +210,12 @@ func (c *Codex) readProfile(ctx context.Context, auth string) (json.RawMessage, 
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(probeDir)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(probeDir)
+		}
+	}()
 	if err := os.Chmod(probeDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -230,7 +235,7 @@ func (c *Codex) readProfile(ctx context.Context, auth string) (json.RawMessage, 
 	client, err := openRPC(ctx, spawn, isolatedEnv(probeDir), timeout)
 	if err != nil {
 		// Opening the server is enough to refresh the token, so write back first.
-		preserveRefreshed(tempAuth, auth, c.ProfilesDir(), original)
+		cleanup = preserveRefreshed(tempAuth, auth, c.ProfilesDir(), original)
 		return nil, err
 	}
 	result, callErr := client.call(ctx, "account/rateLimits/read", nil)
@@ -238,7 +243,7 @@ func (c *Codex) readProfile(ctx context.Context, auth string) (json.RawMessage, 
 	// Refreshed tokens are written back so the profile stays usable, including
 	// when the reading failed: the rotation already happened and the old token is
 	// already revoked. Failing to compare or copy is not a probe failure.
-	preserveRefreshed(tempAuth, auth, c.ProfilesDir(), original)
+	cleanup = preserveRefreshed(tempAuth, auth, c.ProfilesDir(), original)
 	if callErr != nil {
 		return nil, callErr
 	}

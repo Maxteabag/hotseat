@@ -16,6 +16,7 @@ package claude
 // `launch` passes the token through the child process environment only.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -522,6 +523,48 @@ type liveSnapshotter interface {
 	profiles() ([]Account, error)
 }
 
+// rescueInterrupted preserves an unowned credential before another switch.
+func rescueInterrupted(store ProfileStore, live string) error {
+	raw, err := os.ReadFile(live)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(store.ProfilesDir())
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		saved, err := os.ReadFile(filepath.Join(store.ProfilesDir(), entry.Name(), "credentials.json"))
+		if err == nil && bytes.Equal(saved, raw) {
+			return nil
+		}
+	}
+	// No known-good copy. The switch may have stopped before or after the
+	// live write. Preserve the bytes privately, without attributing them.
+	file, err := os.CreateTemp(store.ProfilesDir(), ".recovered-*")
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(raw)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	Warn(fmt.Sprintf("hotseat: a previous switch was interrupted; saved the unidentified login privately at %s", file.Name()))
+	return nil
+}
+
 // Switch changes the machine-wide default account.
 //
 // Refuses unless the caller has acknowledged how many sessions this disturbs,
@@ -561,7 +604,14 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 
 	// Snapshot the outgoing account first, but only into a profile that already
 	// holds that same account. Writing it anywhere else destroys a live token.
-	if snap, ok := backend.(liveSnapshotter); ok {
+	pending := filepath.Join(store.ProfilesDir(), ".switching")
+	if _, err := os.Lstat(pending); err == nil {
+		if err := rescueInterrupted(store, live); err != nil {
+			return SwitchResult{}, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return SwitchResult{}, err
+	} else if snap, ok := backend.(liveSnapshotter); ok {
 		current, err := snap.active()
 		if err != nil {
 			var backendErr *BackendError
@@ -639,11 +689,15 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 	if err != nil {
 		return SwitchResult{}, err
 	}
+	if err := WritePrivate(pending, []byte(alias)); err != nil {
+		return SwitchResult{}, err
+	}
 	if err := WritePrivate(live, payload); err != nil {
 		return SwitchResult{}, err
 	}
 
-	if _, err := os.Stat(identityFile); err == nil {
+	_, identityErr := os.Stat(identityFile)
+	if identityErr == nil {
 		config := IdentityFile(store.Root())
 		if err := replaceIdentity(config, identityFile); err != nil {
 			return SwitchResult{}, actionErrorf(err, "Switched credentials but could not update identity: %v", err)
@@ -651,10 +705,17 @@ func Switch(backend Backend, alias string, sessions int, acknowledged bool) (Swi
 	}
 
 	marker := filepath.Join(store.ProfilesDir(), ".current_profile")
-	if err := os.WriteFile(marker, []byte(alias), 0o644); err != nil {
+	if err := WritePrivate(marker, []byte(alias)); err != nil {
 		return SwitchResult{}, actionErrorf(err, "Switched, but the active-profile marker is now wrong: %v", err)
 	}
 
+	// With no identity file the old identity is still present, so keep
+	// the guard until a later switch establishes a complete pair.
+	if identityErr == nil {
+		if err := os.Remove(pending); err != nil {
+			return SwitchResult{}, err
+		}
+	}
 	return SwitchResult{Alias: alias, Switched: true, SessionsAffected: sessions}, nil
 }
 

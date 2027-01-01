@@ -154,7 +154,8 @@ func atomicWrite(target string, payload []byte) error {
 	return os.Rename(name, target)
 }
 
-// preserveRefreshed copies a credential back to where it came from when the probe
+// preserveRefreshed returns whether the caller may discard the temporary home.
+// It copies a credential back to where it came from when the probe
 // rotated it. original is what the probe's copy started from.
 //
 // A probe runs Codex against a throwaway copy, and Codex refreshes the token in
@@ -167,45 +168,43 @@ func atomicWrite(target string, payload []byte) error {
 // user switches account, signs in again, or a session refreshes it. An unrotated
 // copy is therefore never written, and a rotated one never replaces a different
 // account or a newer credential.
-func preserveRefreshed(temporary, source, profilesDir string, original []byte) {
+func preserveRefreshed(temporary, source, profilesDir string, original []byte) bool {
 	fresh, err := os.ReadFile(temporary)
 	if err != nil || bytes.Equal(fresh, original) {
-		return
+		return true
 	}
 	if !holdsCredential(fresh) {
 		// Codex rewrites auth.json in place, so one killed at the deadline can
 		// leave half a file. The stored credential is the better copy.
 		Warn(fmt.Sprintf("hotseat: the Codex probe left an incomplete credential; keeping %s", source))
-		return
+		return true
 	}
 	guard, err := activationLock(profilesDir)
 	if err != nil {
-		Warn("hotseat: unable to lock saved profiles during a Codex credential update")
-		return
+		Warn(fmt.Sprintf("hotseat: could not lock the profiles; the refreshed credential is still at %s", temporary))
+		return false
 	}
 	defer guard.Close()
 	current, err := os.ReadFile(source)
 	if err != nil {
-		return
+		Warn(fmt.Sprintf("hotseat: could not read the original login; the refreshed credential is still at %s", temporary))
+		return false
 	}
 	target := source
 	if !bytes.Equal(current, original) {
 		now, rotated := describe(current), describe(fresh)
 		if now.AccountID == rotated.AccountID && now.Email == rotated.Email {
 			if !refreshedAfter(rotated, now) {
-				return
+				return true
 			}
 		} else if target = profileHolding(profilesDir, original); target == "" {
-			Warn(fmt.Sprintf("hotseat: %s changed account during a Codex probe; the token refreshed for %s was not stored",
-				source, rotated.Email))
-			return
+			Warn(fmt.Sprintf("hotseat: the account changed; the refreshed credential is still at %s", temporary))
+			return false
 		}
 	}
 	if err := atomicWrite(target, fresh); err != nil {
-		// The rotated token exists only in the temp copy that is about to be
-		// removed; say so rather than lock the account out silently.
-		Warn(fmt.Sprintf("hotseat: could not store the refreshed Codex token for %s: %v", target, err))
-		return
+		Warn(fmt.Sprintf("hotseat: write-back failed; the refreshed credential is still at %s", temporary))
+		return false
 	}
 	// Compare skips the saved twin of the live login. Update that twin only
 	// while it still holds the exact spent credential, never a newer one.
@@ -221,6 +220,7 @@ func preserveRefreshed(temporary, source, profilesDir string, original []byte) {
 			Warn("hotseat: could not update the matching live login")
 		}
 	}
+	return true
 }
 
 // holdsCredential reports whether raw is a complete auth.json that can sign in.

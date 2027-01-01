@@ -109,7 +109,51 @@ class Activation(unittest.TestCase):
         for name in ("anna","bob","cam"):
             self.assertEqual(json.loads((self.p/name/"auth.json").read_text()),codex(name))
 
-    def rotate(self, provider, expected):
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_interrupted_then_rotated(self):
+        # The crash can fall on either side of writing Bob's live login.
+        for renewed, target in (("anna","anna"), ("anna","bob"), ("bob","anna"), ("bob","bob")):
+            with self.subTest(renewed=renewed,target=target):
+                root=self.claude()
+                profiles=root/"profiles"
+                (profiles/".switching").write_text("bob")
+                fresh={"claudeAiOauth":{"accessToken":renewed+"+","refreshToken":"refresh-"+renewed+"+","expiresAt":3000}}
+                write(root/".credentials.json",fresh)
+                result=self.run_tool("switch",target,"--yes")
+                self.assertEqual(result.returncode,0)
+                self.assertEqual(json.loads((profiles/"anna/credentials.json").read_text())["claudeAiOauth"]["accessToken"],"anna")
+                self.assertEqual(json.loads((profiles/"bob/credentials.json").read_text())["claudeAiOauth"]["accessToken"],"bob")
+                self.assertFalse((profiles/".switching").exists())
+                rescued=[f for f in profiles.glob(".recovered-*") if str(f).encode() in result.stderr]
+                self.assertEqual(len(rescued),1)
+                self.assertEqual(rescued[0].stat().st_mode & 0o777,0o600)
+                self.assertEqual(json.loads(rescued[0].read_text()),fresh)
+
+    def test_switch_completed_after_term(self):
+        with (self.p/".activation.lock").open("w") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            child=self.spawn("codex-account","switch","bob")
+            time.sleep(.6)
+            child.terminate()
+            time.sleep(.1)
+        self.assertEqual(child.wait(timeout=5),0)
+        self.assertEqual(json.loads((self.r/"auth.json").read_text()),codex("bob"))
+
+    def test_writeback_lock_timeout_keeps_copy(self):
+        with (self.p/".activation.lock").open("w") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self.rotate("codex",3)
+            self.assertEqual(len(list(self.h.glob("codex-limits-*/auth.json"))),3)
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Claude file store")
+    def test_claude_term_during_renewal(self):
+        root=self.claude()
+        self.rotate("claude",2,delay=True)
+        for alias in ("anna","bob"):
+            saved=json.loads((root/"profiles"/alias/"credentials.json").read_text())
+            self.assertTrue(saved["claudeAiOauth"]["refreshToken"].endswith("+"))
+
+    def rotate(self, provider, expected, delay=False):
         self.env["HOTSEAT_SNAPSHOT_PROVIDERS"]=provider
         fake=self.h/provider
         fake.write_text("#!"+sys.executable+"\n"+"""
@@ -133,6 +177,8 @@ path.write_text(json.dumps(data))
 (Path(os.environ["HOME"])/("spent-"+name)).touch()
 time.sleep(60)
 """)
+        if delay:
+            fake.write_text(fake.read_text().replace("path.write_text(json.dumps(data))","import signal; signal.signal(signal.SIGTERM,signal.SIG_IGN)").replace("time.sleep(60)","time.sleep(.5); path.write_text(json.dumps(data)); time.sleep(60)"))
         fake.chmod(0o755)
         process=self.spawn("list","--json")
         until=time.monotonic()+12

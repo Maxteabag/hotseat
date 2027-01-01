@@ -631,13 +631,16 @@ func (p *Profiles) ProbeCredentials(ctx context.Context, authPath, profileName s
 		profileName = "live"
 	}
 	probeDir := filepath.Join(p.Home, fmt.Sprintf(".probe_%s_%d", profileName, p.processID()))
-	if fileExists(probeDir) || isSymlink(probeDir) {
-		_ = os.RemoveAll(probeDir)
-	}
-	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+	// Never clear a retained credential from an earlier failed write-back.
+	if err := os.Mkdir(probeDir, 0o700); err != nil {
 		return ProbeResult{Status: "error", Email: &email, Error: err.Error()}
 	}
-	defer os.RemoveAll(probeDir)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(probeDir)
+		}
+	}()
 	tempAuth := filepath.Join(probeDir, "auth.json")
 	original, err := copyCredential(authPath, tempAuth)
 	if err != nil {
@@ -650,7 +653,7 @@ func (p *Profiles) ProbeCredentials(ctx context.Context, authPath, profileName s
 	// Preserve refreshed tokens if any, including after a failed run: the probe
 	// may have rotated the credential before it failed, and the token it replaced
 	// is already revoked.
-	preserveRefreshed(tempAuth, authPath, p.ProfilesDir(), original)
+	cleanup = preserveRefreshed(tempAuth, authPath, p.ProfilesDir(), original)
 
 	if runErr != nil {
 		return ProbeResult{Status: "error", Email: &email, Error: runErr.Error()}

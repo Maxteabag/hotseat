@@ -401,6 +401,15 @@ func refreshViaCLI(parent context.Context, directory string, credentials map[str
 	defer cancel()
 	argv := RefreshCommand(claude)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// Cancellation must leave time for the CLI to finish persisting a
+	// rotation. Do not spend the entire Host grace period on a hung CLI.
+	cmd.Cancel = func() error {
+		until := time.Now().Add(5 * time.Second)
+		for time.Now().Before(until) && !rotatedSince(credPath, seeded) {
+			time.Sleep(25 * time.Millisecond)
+		}
+		return cmd.Process.Kill()
+	}
 	cmd.Dir = work
 	cmd.Env = env
 	// A private unlinked descriptor retains only in-process native error evidence.
@@ -415,7 +424,9 @@ func refreshViaCLI(parent context.Context, directory string, credentials map[str
 	if err := cliErr; err != nil {
 		var exit *exec.ExitError
 		var failure error
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			failure = context.Canceled
+		} else if ctx.Err() != nil {
 			failure = refreshErrorf(ctx.Err(), "could not run %s: timed out after %d seconds", claude, int(CLITimeout/time.Second))
 		} else if !errors.As(err, &exit) {
 			// A non-zero exit is the CLI's business (check=False); failing to

@@ -3,8 +3,10 @@
 package codex
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,9 +22,18 @@ func activationLock(profiles string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		f.Close()
-		return nil, err
+	// Leave time to retain the copy before a stopped Host's final KILL.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+			f.Close()
+			return nil, err
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	current, err := os.Lstat(name)
 	held, statErr := f.Stat()
