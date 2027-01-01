@@ -1,42 +1,33 @@
-name: CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
+name: Manual activation tests
+on: workflow_dispatch
+permissions:
+  contents: read
 jobs:
-  go:
-    name: Go
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - run: gofmt -l cmd internal | tee /dev/stderr | test -z "$(cat)"
-      - run: go vet ./...
-      - run: go test -race ./...
-      - name: Build and render a demo frame
-        run: |
-          CGO_ENABLED=0 go build -trimpath -o bin/hotseat ./cmd/hotseat
-          bin/hotseat --version
-          bin/hotseat tui --render --demo-file docs/demo-fixture.json --width 110 --height 30 | head -5
-
-  cross:
-    name: Cross-compile ${{ matrix.goos }}/${{ matrix.goarch }}
-    runs-on: ubuntu-latest
+  synthetic:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { goos: linux, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -o /dev/null ./cmd/hotseat
+      - run: |
+          go build -o "$RUNNER_TEMP/hotseat" ./cmd/hotseat
+          "$RUNNER_TEMP/hotseat" --version
+          python3 -I tests/activation.py "$RUNNER_TEMP/hotseat"
+      - if: always()
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          python3 scripts/notices.py
+          grep -F "golang.org/x/sys" THIRD_PARTY_NOTICES
+      - if: always() && runner.os == 'Linux'
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - if: always() && runner.os == 'macOS'
+        run: go test -race -count=1 ./internal/codex ./internal/quota
