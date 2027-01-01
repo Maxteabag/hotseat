@@ -883,3 +883,38 @@ func TestLaunchersUseTheInjectedSpawnAndTerminal(t *testing.T) {
 		t.Fatalf("spawn did not use the injected function: %q %v", argv, err)
 	}
 }
+
+// An embedded desk must not query an unrelated service just because another
+// service has several profiles. Both list and tui --snapshot are used.
+func TestScopedSnapshot(t *testing.T) {
+	for _, only := range []string{"codex", "claude", ""} {
+		t.Run("only-"+only, func(t *testing.T) {
+			t.Setenv("HOTSEAT_SNAPSHOT_PROVIDERS", only)
+			var probes atomic.Int32
+			read := func(context.Context, string) (quota.Summary, error) {
+				probes.Add(1)
+				return quota.Summary{}, nil
+			}
+			b, backend, cx := newBridge(t, read)
+			b.Muse = fakeMuse{err: errors.New("unexpected Muse read")}
+			c := newCollector(t, backend)
+			c.Codex = cx
+			c.Usage = read
+			s, err := c.Build(context.Background())
+			if err != nil || s.Error != nil {
+				t.Fatal("list failed", err, s.Error)
+			}
+			rows, err := b.Rows(context.Background(), true)
+			if err != nil || len(rows.Errors) != 0 {
+				t.Fatal("desk failed", err, rows.Errors)
+			}
+			if (only == "claude") != (len(s.Accounts) == 1) ||
+				(only != "claude" && probes.Load() != 0) ||
+				(only == "claude" && probes.Load() == 0) ||
+				(only == "codex") != (len(cx.withLimits) == 2) ||
+				(only != "codex" && len(cx.withLimits) != 0) {
+				t.Fatalf("%s: Claude probes %d, Codex reads %v", only, probes.Load(), cx.withLimits)
+			}
+		})
+	}
+}
